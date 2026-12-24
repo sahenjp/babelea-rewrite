@@ -1,0 +1,21 @@
+[package]
+name = "babelea-rewrite"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Minimal, fast token-budget retrieval memory for LLM agents (Rust + C + x86-64 assembly)."
+publish = false
+
+[lib]
+name = "bab"
+
+[[bin]]
+name = "bab"
+path = "src/main.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
