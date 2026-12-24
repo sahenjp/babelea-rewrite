@@ -1,5 +1,3 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # Babelea-rewrite
 
 [Babelea](https://github.com/Babelea/Babelea) の中核だけを Rust / C / x86-64 アセンブリで書き直した、LLM エージェント用の検索メモリです。
