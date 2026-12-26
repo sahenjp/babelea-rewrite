@@ -28,6 +28,53 @@ impl Json {
         }
     }
 
+    /// Returns a number written as an unsigned integer that fits `u64`.
+    pub fn u64(&self) -> Option<u64> {
+        match self {
+            Json::Num(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns a number written as an integer that fits `i64`.
+    pub fn i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns a number as the nearest finite `f64`.
+    pub fn f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(s) => s.parse().ok().filter(|v: &f64| v.is_finite()),
+            _ => None,
+        }
+    }
+
+    pub fn bool(&self) -> Option<bool> {
+        match *self {
+            Json::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Reads a fact ID from an unsigned integer or a string of ASCII digits.
+    pub fn parse_fact_id(&self) -> Option<u64> {
+        match self {
+            // `u64::from_str` alone would accept a leading `+`.
+            Json::Num(s) | Json::Str(s) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// Reads a non-negative integer, also from a string or a float such as `100.0`.
     pub fn u32(&self) -> Option<u32> {
         match self {
@@ -225,7 +272,11 @@ impl Parser<'_> {
 
     /// Reads the digits after `\u`, joining surrogate pairs; a lone surrogate becomes U+FFFD.
     fn escape(&mut self) -> Option<char> {
-        let hex = |p: &Self| u32::from_str_radix(p.s.get(p.at..p.at + 4)?, 16).ok();
+        // `from_str_radix` alone would accept a leading `+`.
+        let hex = |p: &Self| {
+            let digits = p.s.get(p.at..p.at + 4).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            u32::from_str_radix(digits, 16).ok()
+        };
         let a = hex(self)?;
         self.at += 4;
         if (0xd800..0xdc00).contains(&a) && self.s[self.at..].starts_with("\\u") {
@@ -250,17 +301,91 @@ mod tests {
         let s = r#"{"a":[1,-2.5e3,true,false,null,[]],"b":{"c":"q\"\\\n\u0001日本🎄"},"d":{}}"#;
         assert_eq!(Json::parse(s).unwrap().to_string(), s);
         assert_eq!(Json::parse(r#" "\ud83c\udf84 \u3042 \ud83c x" "#).unwrap().str(), Some("🎄 あ \u{fffd} x"));
-        assert_eq!(Json::parse(r##"["7","#8",9.0,-1,"x",1.5,1e99]"##).map(|j| match j {
-            Json::Arr(a) => a.iter().map(|x| x.u32()).collect(),
-            _ => vec![],
-        }), Some(vec![Some(7), Some(8), Some(9), None, None, None, None]));
+        assert_eq!(
+            Json::parse(r##"["7","#8",9.0,-1,"x",1.5,1e99]"##).map(|j| match j {
+                Json::Arr(a) => a.iter().map(|x| x.u32()).collect(),
+                _ => vec![],
+            }),
+            Some(vec![Some(7), Some(8), Some(9), None, None, None, None])
+        );
     }
 
     #[test]
     fn rejects_malformed_input() {
-        for s in ["", "{", "[1,]", "{\"a\"}", "tru", "1 2", "\"\\x\"", "\"\\u12\"", "\"abc", "--1", "\"\\ud83c\\u\"", "[1}", "+1", "1.", ".5", "01", "-", "1e"] {
+        for s in [
+            "",
+            "{",
+            "[1,]",
+            "{\"a\"}",
+            "tru",
+            "1 2",
+            "\"\\x\"",
+            "\"\\u12\"",
+            "\"abc",
+            "--1",
+            "\"\\ud83c\\u\"",
+            "[1}",
+            "+1",
+            "1.",
+            ".5",
+            "01",
+            "-",
+            "1e",
+        ] {
             assert_eq!(Json::parse(s), None, "{s}");
         }
         assert_eq!(Json::parse(&"[".repeat(100_000)), None);
+    }
+
+    #[test]
+    fn unicode_escapes_need_four_hex_digits() {
+        for s in [r#""\u+123""#, r#""\u-123""#, r#""\u 123""#, r#""\u12G4""#, r#""\ud83c\u+c84""#] {
+            assert_eq!(Json::parse(s), None, "{s}");
+        }
+        assert_eq!(Json::parse(r#""\u00E9\u00e9""#).unwrap().str(), Some("éé"));
+    }
+
+    #[test]
+    fn fact_ids_accept_only_unsigned_digits() {
+        let id = |s: &str| Json::parse(s).unwrap().parse_fact_id();
+        for (s, n) in [("0", 0), ("42", 42), (r#""007""#, 7), ("18446744073709551615", u64::MAX)] {
+            assert_eq!(id(s), Some(n), "{s}");
+        }
+        assert_eq!(id(r#""18446744073709551615""#), Some(u64::MAX));
+        for s in [
+            "-1",
+            "-0",
+            "1.0",
+            "1e3",
+            "18446744073709551616",
+            r#""""#,
+            r#""+1""#,
+            r#""-1""#,
+            r#"" 1""#,
+            r#""1 ""#,
+            r##""#1""##,
+            r#""0x1f""#,
+            r#""1.5""#,
+            r#""١""#,
+            "true",
+            "null",
+            "[1]",
+            "{}",
+        ] {
+            assert_eq!(id(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn typed_accessors_match_their_own_type() {
+        let j = |s: &str| Json::parse(s).unwrap();
+        assert_eq!(j("18446744073709551615").u64(), Some(u64::MAX));
+        assert_eq!((j("-1").u64(), j("1.0").u64(), j(r#""1""#).u64()), (None, None, None));
+        assert_eq!(j("-9223372036854775808").i64(), Some(i64::MIN));
+        assert_eq!((j("9223372036854775808").i64(), j("1e3").i64()), (None, None));
+        assert_eq!((j("-2.5e3").f64(), j("1e999").f64(), j(r#""1""#).f64()), (Some(-2500.0), None, None));
+        assert_eq!((j("false").bool(), j("0").bool()), (Some(false), None));
+        assert_eq!(j("[null]").arr(), Some(&[Json::Null][..]));
+        assert_eq!(j("{}").arr(), None);
     }
 }

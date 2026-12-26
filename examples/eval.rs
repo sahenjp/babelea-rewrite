@@ -34,7 +34,7 @@ fn main() {
             let inputs: Vec<Input> = turns
                 .iter()
                 .enumerate()
-                .map(|(i, p)| Input { id: i as u32, session: p[1], day: p[3].parse().unwrap(), line: 0, text: p[4], turn: true })
+                .map(|(i, p)| Input { id: i as u32, session: p[1], day: p[3].parse().unwrap(), line: 0, text: p[4], turn: true, tier: 0 })
                 .collect();
             let seg = Segment::open(Bytes::Owned(build(&inputs, 0, 0).into())).unwrap();
             {

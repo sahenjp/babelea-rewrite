@@ -13,6 +13,10 @@ use std::mem::size_of;
 
 const MAGIC: [u8; 8] = *b"BABSEG\x01\0";
 const GAP: u32 = 2;
+/// Flag in `_reserved[1]`: `_reserved[0]` holds the CRC-32C of all bytes after the header.
+const HAS_PAYLOAD_CRC: u32 = 1;
+/// Flag in `_reserved[1]`: an 8-byte store id follows the header, under the payload CRC.
+const HAS_STORE_ID: u32 = 2;
 /// BM25 with k1 = 1.2 and b = 0.5; `TF_MAX` is the saturated term-frequency factor.
 const K1: f32 = 1.2;
 const B: f32 = 0.5;
@@ -66,6 +70,16 @@ pub struct Doc {
 
 /// Set in [`Doc::flags`] when the passage is a conversation turn.
 pub const TURN: u16 = 1;
+/// [`Doc::flags`] bits holding [`Input::tier`].
+const TIER_SHIFT: u16 = 1;
+const TIER_MASK: u16 = 7 << TIER_SHIFT;
+
+impl Doc {
+    /// Returns [`Input::tier`] as recorded at build time.
+    pub fn tier(&self) -> u8 {
+        ((self.flags & TIER_MASK) >> TIER_SHIFT) as u8
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +127,8 @@ pub struct Input<'a> {
     pub line: u32,
     pub text: &'a str,
     pub turn: bool,
+    /// Trust tier of a vetted write plus one; 0 means none was recorded.
+    pub tier: u8,
 }
 
 /// An opened segment.
@@ -126,7 +142,10 @@ fn bad(what: &str) -> Error {
 }
 
 impl Segment {
-    /// Checks the header and section bounds; posting lists are checked as they are read.
+    /// Checks the header, section bounds and payload integrity.
+    ///
+    /// Segments without a payload checksum are only checked for valid UTF-8;
+    /// posting lists are bounds-checked as they are read.
     pub fn open(buf: Bytes) -> Result<Self> {
         let b: &[u8] = &buf;
         let h = *b.get(..size_of::<Header>()).and_then(cast::<Header>).ok_or_else(|| bad("too short"))?.first().unwrap();
@@ -145,7 +164,49 @@ impl Segment {
             && s.try_sessions().map(|x| x.len()) == Some(h.n_sess as usize)
             && s.part::<u64>(h.speakers, h.dict).map(|x| x.len()) == Some(h.n_speakers as usize)
             && s.part::<Entry>(h.dict, h.post).map(|x| x.len()) == Some(1 << h.dict_log2);
-        sizes.then_some(s).ok_or_else(|| bad("section sizes"))
+        if !sizes {
+            return Err(bad("section sizes"));
+        }
+        if h._reserved[1] & HAS_PAYLOAD_CRC == 0 {
+            s.verify_utf8()?;
+        } else if h._reserved[0] != crc32c(&s.buf[size_of::<Header>()..]) {
+            return Err(bad("payload checksum"));
+        }
+        if h._reserved[1] & HAS_STORE_ID != 0 && h.text < size_of::<Header>() as u64 + 8 {
+            return Err(bad("store id"));
+        }
+        Ok(s)
+    }
+
+    /// Identity of the owning store; 0 for segments written without one.
+    pub fn store_id(&self) -> u64 {
+        if self.h._reserved[1] & HAS_STORE_ID == 0 {
+            return 0;
+        }
+        let at = size_of::<Header>();
+        self.buf.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    /// Fails if any passage or session name is out of bounds or not UTF-8.
+    pub fn verify_utf8(&self) -> Result<()> {
+        let utf8 = |b: Option<&[u8]>| b.is_some_and(|b| std::str::from_utf8(b).is_ok());
+        let arena = &self.buf[self.h.text as usize..self.h.docs as usize];
+        let text = |d: &Doc| {
+            let a = usize::try_from(d.text_off).ok()?;
+            arena.get(a..a.checked_add(d.text_len as usize)?)
+        };
+        if !self.docs().iter().filter(|d| d.text_len > 0).all(|d| utf8(text(d))) {
+            return Err(bad("passage text"));
+        }
+        let names = &self.buf[self.h.names as usize..self.h.speakers as usize];
+        let name = |s: &Session| {
+            let a = s.name_off as usize;
+            names.get(a..a.checked_add(s.name_len as usize)?)
+        };
+        if !self.sessions().iter().all(|s| utf8(name(s))) {
+            return Err(bad("session name"));
+        }
+        Ok(())
     }
 
     fn part<T: Pod>(&self, a: u64, b: u64) -> Option<&[T]> {
@@ -247,6 +308,7 @@ impl Segment {
             line: d.line,
             text: std::str::from_utf8(self.text(d)).unwrap_or(""),
             turn: d.flags & TURN != 0,
+            tier: d.tier(),
         })
     }
 }
@@ -340,6 +402,11 @@ fn split_even<'a, 'b>(items: &'a [(u32, Input<'b>)], parts: usize) -> Vec<&'a [(
 /// Builds a segment. Passages keep their relative order within each session; a passage
 /// with an empty session name stands alone.
 pub fn build(inputs: &[Input], gen: u64, next_id: u32) -> Vec<u8> {
+    build_owned(inputs, gen, next_id, 0)
+}
+
+/// Like [`build`], stamping the owning store's id when it is not 0.
+pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> Vec<u8> {
     let mut by_name: HashMap<&str, u32> = HashMap::new();
     let mut names: Vec<&str> = vec![];
     let mut of: Vec<u32> = Vec::with_capacity(inputs.len());
@@ -415,7 +482,7 @@ pub fn build(inputs: &[Input], gen: u64, next_id: u32) -> Vec<u8> {
             line: d.line,
             id: d.id,
             speaker,
-            flags: if d.turn { TURN } else { 0 },
+            flags: if d.turn { TURN } else { 0 } | (u16::from(d.tier) << TIER_SHIFT & TIER_MASK),
         };
         arena.extend_from_slice(d.text.as_bytes());
         lens[s] = dl;
@@ -494,6 +561,9 @@ pub fn build(inputs: &[Input], gen: u64, next_id: u32) -> Vec<u8> {
         &post,
     ];
     let mut out = vec![0u8; size_of::<Header>()];
+    if store_id != 0 {
+        out.extend_from_slice(&store_id.to_le_bytes());
+    }
     out.reserve(sections.iter().map(|s| s.len() + 8).sum());
     let mut offs = [0u64; 7];
     for (i, s) in sections.iter().enumerate() {
@@ -522,7 +592,11 @@ pub fn build(inputs: &[Input], gen: u64, next_id: u32) -> Vec<u8> {
         dict_log2: log2,
         next_id,
         total_len,
-        _reserved: [0; 3],
+        _reserved: [
+            crc32c(&out[size_of::<Header>()..]),
+            HAS_PAYLOAD_CRC | if store_id != 0 { HAS_STORE_ID } else { 0 },
+            0,
+        ],
         crc: 0,
     };
     h.crc = crc32c(&bytes_of(&[h])[..size_of::<Header>() - 4]);
@@ -546,7 +620,7 @@ mod tests {
         let v: Vec<Input> = texts
             .iter()
             .enumerate()
-            .map(|(i, t)| Input { id: i as u32, session: t.0, day: 20_000, line: 0, text: t.1, turn: true })
+            .map(|(i, t)| Input { id: i as u32, session: t.0, day: 20_000, line: 0, text: t.1, turn: true, tier: 0 })
             .collect();
         Segment::open(Bytes::Owned(build(&v, 7, 99).into())).unwrap()
     }
@@ -583,10 +657,42 @@ mod tests {
         assert!(s.lookup(lx.hash("absent").unwrap()).is_none());
     }
 
+    /// Rewrites a segment as written before payload checksums existed.
+    fn legacy(mut b: Vec<u8>) -> Vec<u8> {
+        let end = size_of::<Header>();
+        // `_reserved` is the 12 bytes before the header CRC.
+        b[end - 16..end - 4].fill(0);
+        let crc = crc32c(&b[..end - 4]);
+        b[end - 4..end].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn damaged_text_is_rejected_not_dropped() {
+        let v = [Input { id: 1, session: "notes", day: 1, line: 0, text: "remember the milk", turn: false, tier: 0 }];
+        let good = build(&v, 0, 2);
+        let text = size_of::<Header>();
+        let flip = |b: &[u8], at: usize, x: u8| {
+            let mut b = b.to_vec();
+            b[at] ^= x;
+            Segment::open(Bytes::Owned(b.into()))
+        };
+        // A flip that keeps valid UTF-8 is caught only by the checksum.
+        for x in [0x01, 0x80] {
+            let e = flip(&good, text, x).err().unwrap();
+            assert_eq!(e.kind(), ErrorKind::InvalidData);
+        }
+        let old = legacy(good);
+        let s = Segment::open(Bytes::Owned(old.as_slice().into())).unwrap();
+        s.verify_utf8().unwrap();
+        assert_eq!(s.inputs().next().unwrap().text, "remember the milk");
+        assert!(flip(&old, text, 0x80).is_err());
+    }
+
     #[test]
     fn damaged_files_never_panic() {
         let good = {
-            let v = [Input { id: 1, session: "s", day: 1, line: 0, text: "hello world again", turn: false }];
+            let v = [Input { id: 1, session: "s", day: 1, line: 0, text: "hello world again", turn: false, tier: 0 }];
             build(&v, 0, 2)
         };
         let mut lx = Lexer::new();
@@ -597,8 +703,14 @@ mod tests {
         for i in 0..good.len() {
             let mut b = good.clone();
             b[i] ^= 0xff;
+            assert!(Segment::open(Bytes::Owned(b.into())).is_err(), "byte {i}");
+        }
+        // Legacy segments carry no payload checksum, so accessors must stay in bounds.
+        let old = legacy(good);
+        for i in size_of::<Header>()..old.len() {
+            let mut b = old.clone();
+            b[i] ^= 0xff;
             if let Ok(s) = Segment::open(Bytes::Owned(b.into())) {
-                assert!(i >= size_of::<Header>());
                 for d in s.docs() {
                     s.text(d);
                     s.session_name(d.sess);

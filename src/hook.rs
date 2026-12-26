@@ -1,5 +1,11 @@
 //! Claude Code hooks: recall notes for a prompt, record the reply that ends a turn.
 
+use crate::engine::{sidecar, BabeleaEngine};
+use crate::facts::advisory_quarantine;
+use crate::memory::session::SessionPacker;
+use crate::obj;
+use std::io::Error;
+
 use crate::json::Json;
 use crate::search::Options;
 use crate::serve::Memory;
@@ -41,11 +47,108 @@ pub fn handle(mem: &mut Memory, event: &Json, budget: u32) -> Result<Option<Stri
         }
         "Stop" => {
             let reply = get("last_assistant_message").trim();
-            if reply.chars().count() >= MIN_REPLY {
+            // Recall does not filter by trust, so instruction-like replies are never stored.
+            // Stored replies carry no trust metadata and therefore load at L0Staging.
+            if reply.chars().count() >= MIN_REPLY && advisory_quarantine(reply).is_none() {
                 mem.main.add(session, text::today(), reply, None)?;
             }
             Ok(None)
         }
         _ => Ok(None),
     }
+}
+
+fn content(value: &Json) -> Option<String> {
+    match value {
+        Json::Str(s) => Some(s.clone()),
+        Json::Arr(v) => Some(v.iter().filter_map(content).collect::<Vec<_>>().join("\n")),
+        Json::Obj(_) => value.get("text").or_else(|| value.get("content")).and_then(content),
+        _ => None,
+    }
+}
+
+pub fn payload(raw: &str) -> (String, Option<String>) {
+    let Some(j @ Json::Obj(_)) = Json::parse(raw) else { return (raw.trim().into(), None) };
+    let session = j.get("session_id").or_else(|| j.get("sessionId")).and_then(Json::str).map(str::to_owned);
+    let mut parts = vec![];
+    for keys in [
+        &["prompt", "user_prompt", "query", "message", "text", "content"][..],
+        &["response", "assistant_response", "assistant", "output", "last_assistant_message"],
+    ] {
+        if let Some(body) = keys.iter().find_map(|k| j.get(k).and_then(content)) {
+            parts.push(body);
+        }
+    }
+    if parts.is_empty() {
+        if let Some(messages) = j.get("messages").and_then(Json::arr) {
+            parts.extend(messages.iter().rev().take(6).rev().filter_map(content));
+        }
+    }
+    (parts.join("\n"), session)
+}
+
+pub fn prefetch(
+    engine: &mut BabeleaEngine,
+    session: &str,
+    query: &str,
+    budget: u32,
+    delta: u32,
+    kv: bool,
+) -> Result<Json> {
+    let path =
+        sidecar(engine.memory.main.path(), &format!(".kv.{}.json", crate::proof::sha256_hex(session.as_bytes())));
+    let _lock = if kv {
+        let lock = engine.memory.main.lock()?;
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let packer = Json::parse(&raw)
+                    .as_ref()
+                    .and_then(SessionPacker::restore)
+                    .ok_or_else(|| Error::other("invalid hook ledger"))?;
+                *engine.state.session_mut(session, Default::default()) = packer;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    let args = obj! {"session_id"=>session,"query"=>query,"budget_tokens"=>budget as u64,"delta_budget_tokens"=>delta as u64,"kv_delta"=>kv};
+    let (body, mut out) = engine.call(if kv { "babelea_session_turn" } else { "babelea_query" }, &args)?;
+    if kv {
+        let ledger = engine.state.sessions[session].snapshot();
+        crate::sys::replace_file(&path, ledger.to_string().as_bytes())?;
+    }
+    if let Json::Obj(fields) = &mut out {
+        fields.push(("text".into(), body.into()));
+        if !kv {
+            fields.push(("session_id".into(), session.into()));
+            fields.push(("kv_delta_mode".into(), false.into()));
+        }
+    }
+    Ok(out)
+}
+
+pub fn ingest(engine: &mut BabeleaEngine, session: &str, body: &str, pack: &str, tier: &str) -> Result<usize> {
+    let mut kept = 0;
+    for sentence in crate::facts::atomize_prose(body) {
+        let (_, r) = engine.call(
+            "babelea_upsert",
+            &obj! {"text"=>sentence.as_str(),"session"=>session,"pack"=>pack,"trust_tier"=>tier},
+        )?;
+        if r.get("quarantined_directive") == Some(&Json::Bool(false))
+            && r.get("disputed_fork") == Some(&Json::Bool(false))
+            && r.get("trust_tier").and_then(Json::str) != Some("ColdArchive")
+        {
+            // One turn per fact, so deleting the fact deletes exactly its text.
+            let id = r.get("fact_id").and_then(Json::str).unwrap_or_default();
+            engine.call(
+                "babelea_memory_append",
+                &obj! {"text"=>sentence,"session_id"=>session,"turn_id"=>format!("hook-{id}"),"fact_id"=>id},
+            )?;
+            kept += 1;
+        }
+    }
+    Ok(kept)
 }

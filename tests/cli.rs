@@ -68,6 +68,15 @@ fn builds_queries_and_edits() {
 }
 
 #[test]
+fn stored_names_use_forward_slashes() {
+    let d = Dir::new("names");
+    std::fs::create_dir_all(d.0.join("docs/sub")).unwrap();
+    std::fs::write(d.0.join("docs/sub/ops.md"), "Prod runs in Tokyo.\n").unwrap();
+    d.ok(&["build", "k.bab", "docs"]);
+    assert!(d.ok(&["query", "k.bab", "Tokyo"]).starts_with("[sub/ops.md:1] "));
+}
+
+#[test]
 fn hook_records_replies_and_recalls_them_elsewhere() {
     let d = Dir::new("hook");
     let hook = |event: &str, session: &str, key: &str, text: &str| {
@@ -152,7 +161,7 @@ fn speaks_mcp() {
     assert_eq!(replies[0].get("id").unwrap().str(), Some("init"));
     assert_eq!(replies[0].get("result").unwrap().get("protocolVersion").unwrap().str(), Some("2024-11-05"));
     let Some(Json::Arr(tools)) = replies[1].get("result").unwrap().get("tools") else { panic!() };
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 21);
     assert_eq!(text(2), ("saved #1".into(), false));
     assert!(text(3).0.starts_with("[#1 20") && text(3).0.ends_with("] キャッシュの鍵は毎週\n更新する 🎄"));
     assert_eq!(text(4), ("deleted #1".into(), false));

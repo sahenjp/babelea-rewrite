@@ -1,18 +1,23 @@
 [package]
 name = "babelea-rewrite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-description = "Minimal, fast token-budget retrieval memory for LLM agents (Rust + C + x86-64 assembly)."
+description = "Pure Rust zero-dependency retrieval, knowledge, and cognitive memory engine for LLM agents."
 publish = false
 
 [lib]
 name = "bab"
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "bab"
 path = "src/main.rs"
+
+[[bin]]
+name = "babelea"
+path = "src/babelea.rs"
 
 [profile.release]
 lto = "fat"

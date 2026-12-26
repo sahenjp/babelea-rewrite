@@ -1,4 +1,6 @@
 //! Alone in its own process, because it changes the time zone.
+// Windows takes the zone from system settings, not `TZ`.
+#![cfg(unix)]
 
 #[test]
 fn days_follow_the_local_time_zone() {

@@ -1,6 +1,6 @@
 """Regenerate src/o200k.bin, a cuckoo filter over the o200k_base vocabulary.
 
-Usage: vocab.py <output>     (needs `tiktoken`; keep `place` in step with `known` in src/lex.c)
+Usage: vocab.py <output>     (needs `tiktoken`; keep `place` in step with `known` in src/lex.rs)
 
 65,536 buckets of four 16-bit tags. Each token's tag sits in one of its two buckets.
 """

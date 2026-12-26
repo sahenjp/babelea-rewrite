@@ -152,6 +152,12 @@ impl Found {
     }
 }
 
+/// Orders by saturated value, then by earlier candidate.
+fn heap_key(value: f32, i: usize) -> u64 {
+    let scaled = (f64::from(value) * 1e6).clamp(0.0, f64::from(u32::MAX));
+    (scaled as u64) << 32 | u64::from(u32::MAX - i as u32)
+}
+
 /// Reusable query state; create one per thread.
 #[derive(Default)]
 pub struct Searcher {
@@ -422,7 +428,7 @@ impl Searcher {
         let key = |i: usize, left: &[f32]| {
             let c = &cands[i];
             let value = (c.score + bits(c.matched).map(|b| left[b]).sum::<f32>()) * c.thrift;
-            ((value * 1e6) as u64) << 32 | (u32::MAX - i as u32) as u64
+            heap_key(value, i)
         };
         let mut heap: BinaryHeap<u64> = (0..cands.len()).map(|i| key(i, &left)).collect();
         // Counts can run slightly low, so keep a small reserve.
@@ -503,7 +509,7 @@ mod tests {
         let v: Vec<Input> = texts
             .iter()
             .enumerate()
-            .map(|(i, t)| Input { id: i as u32, session: t.0, day: t.1, line: 0, text: t.2, turn: true })
+            .map(|(i, t)| Input { id: i as u32, session: t.0, day: t.1, line: 0, text: t.2, turn: true, tier: 0 })
             .collect();
         Segment::open(Bytes::Owned(build(&v, 0, 0).into())).unwrap()
     }
@@ -570,13 +576,17 @@ mod tests {
     fn damaged_indexes_never_panic() {
         let v: Vec<String> = (0..12).map(|i| format!("Ann: apple pie number {i} with rare{} spice", i / 2)).collect();
         let inputs: Vec<Input> =
-            v.iter().map(|t| Input { id: 1, session: "s", day: 9, line: 0, text: t, turn: true }).collect();
+            v.iter().map(|t| Input { id: 1, session: "s", day: 9, line: 0, text: t, turn: true, tier: 0 }).collect();
         let good = build(&inputs, 0, 0);
         let mut se = Searcher::new();
         for i in 128..good.len() {
             for flip in [0xff, 0x01] {
                 let mut b = good.clone();
                 b[i] ^= flip;
+                // Drop the payload checksum so the search still meets malformed legacy data.
+                b[116] &= !1;
+                let crc = crate::sys::crc32c(&b[..124]).to_le_bytes();
+                b[124..128].copy_from_slice(&crc);
                 let Ok(s) = Segment::open(Bytes::Owned(b.into())) else { continue };
                 for q in ["apple pie spice", "rare3 number 4 Ann"] {
                     let opt = Options { excerpt: 6, names: &["x"], ..Options::default() };
@@ -612,5 +622,14 @@ mod tests {
         let got = top(&[acc], &[View { seg: &s, dead: &[] }], (0.0, 0.0), 50, &mut vec![]);
         let all: Vec<u32> = (0..3000).filter(|i| i % 7 == 6).take(50).collect();
         assert_eq!(got.iter().map(|g| g.2).collect::<Vec<_>>(), all);
+    }
+
+    #[test]
+    fn extreme_scores_saturate_the_heap_key() {
+        let values = [-1.0, 0.0, 1.0, 4294.0, 4295.0, 8600.0, f32::MAX, f32::INFINITY];
+        let keys: Vec<u64> = values.iter().map(|&v| heap_key(v, 7)).collect();
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
+        assert!(heap_key(f32::MAX, 0) > heap_key(4294.0, 0));
+        assert_eq!(u32::MAX - heap_key(f32::MAX, 7) as u32, 7);
     }
 }

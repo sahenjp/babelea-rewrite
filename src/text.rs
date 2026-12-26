@@ -18,7 +18,7 @@ pub fn civil(day: i32) -> (i32, u32, u32) {
 }
 
 /// Converts a civil date to days since 1970-01-01.
-fn day_number(y: i32, m: u32, d: u32) -> i32 {
+pub(crate) fn day_number(y: i32, m: u32, d: u32) -> i32 {
     let y = y as i64 - (m <= 2) as i64;
     let era = y.div_euclid(400);
     let doy = (153 * ((m as i64 + 9) % 12) + 2) / 5 + d as i64 - 1;
@@ -41,8 +41,48 @@ pub fn iso_day(name: &str) -> Option<i32> {
 
 /// Returns the local date as days since 1970-01-01.
 pub fn today() -> i32 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.map_or(0, |d| crate::sys::local_day(d.as_secs() as i64))
+    crate::sys::unix_now_secs().map_or(0, crate::sys::local_day)
+}
+
+/// Folds half-width katakana to full width, composing following sound marks.
+///
+/// Also composes U+3099 and U+309A after full-width katakana.
+pub fn fold_halfwidth_kana(s: &str) -> String {
+    // U+FF61..=U+FF9F in order.
+    const WIDE: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
+    let wide: Vec<char> = WIDE.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '\u{ff61}'..='\u{ff9f}' => wide[c as usize - 0xff61],
+            _ => c,
+        };
+        match chars.peek().and_then(|&mark| compose_kana(c, mark)) {
+            Some(joined) => {
+                out.push(joined);
+                chars.next();
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+fn compose_kana(base: char, mark: char) -> Option<char> {
+    let h_row = "ハヒフヘホ".contains(base);
+    let step = match mark {
+        '\u{ff9e}' | '\u{3099}' => match base {
+            'ウ' => return Some('ヴ'),
+            'ワ' => return Some('ヷ'),
+            'ヲ' => return Some('ヺ'),
+            _ if h_row || "カキクケコサシスセソタチツテト".contains(base) => 1,
+            _ => return None,
+        },
+        '\u{ff9f}' | '\u{309a}' if h_row => 2,
+        _ => return None,
+    };
+    char::from_u32(base as u32 + step)
 }
 
 pub fn is_role(speaker: &str) -> bool {
@@ -244,6 +284,25 @@ mod tests {
         }));
         assert_eq!(iso_day("log-2026-12-25.md"), Some(20_812));
         assert_eq!((iso_day("2026-02-30"), iso_day("2026-13-01"), iso_day("日本-a")), (None, None, None));
+    }
+
+    #[test]
+    fn halfwidth_kana_folds_with_sound_marks() {
+        for (narrow, wide) in [
+            ("ﾊﾞｯｸｱｯﾌﾟ", "バックアップ"),
+            ("ｳﾞｧｲｵﾘﾝ", "ヴァイオリン"),
+            ("ｶ\u{3099}ﾊ\u{309a}ハ\u{3099}", "ガパバ"),
+            ("｢ﾃｽﾄ｣｡", "「テスト」。"),
+            ("ｱﾞﾞｶﾟガ\u{3099}", "ア゛゛カ゜ガ\u{3099}"),
+            ("abc 漢字", "abc 漢字"),
+        ] {
+            assert_eq!(fold_halfwidth_kana(narrow), wide, "{narrow}");
+        }
+    }
+
+    #[test]
+    fn today_reads_the_clock() {
+        assert!(today() > day_number(2024, 1, 1));
     }
 
     #[test]
