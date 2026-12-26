@@ -1,0 +1,250 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  native:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            run_c_abi: true
+          - name: Linux AArch64
+            os: ubuntu-24.04-arm
+            run_c_abi: true
+          - name: macOS Apple Silicon
+            os: macos-latest
+            run_c_abi: false
+          - name: Windows x86_64 MSVC
+            os: windows-latest
+            run_c_abi: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run unit and integration tests
+        run: cargo test --all-targets
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binaries and run sigma-bench
+        shell: bash
+        run: |
+          cargo build --release
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            ./target/release/babelea.exe sigma-bench
+          else
+            ./target/release/babelea sigma-bench
+          fi
+
+      - name: Verify C11 ABI against libbab.a
+        if: matrix.run_c_abi
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cat > "$work/test_ffi.c" <<'EOF'
+          #include <assert.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include "babelea.h"
+
+          int main(void) {
+              uint8_t out[64];
+              size_t out_len = 999;
+
+              const char *ctx = "Deploy key rotates every Friday at 09:00 UTC.";
+              const char *pfx = "Friday";
+              int32_t rc = babelea_draft_propose(
+                  (const uint8_t *)ctx, strlen(ctx),
+                  (const uint8_t *)pfx, strlen(pfx),
+                  out, sizeof(out), &out_len);
+              assert(rc == BABELEA_OK);
+              assert(out_len == 14);
+              assert(memcmp(out, " at 09:00 UTC.", 14) == 0);
+
+              out_len = 123;
+              rc = babelea_draft_propose(
+                  (const uint8_t *)ctx, strlen(ctx),
+                  (const uint8_t *)pfx, strlen(pfx),
+                  out, 0, &out_len);
+              assert(rc == BABELEA_ERR_BUFFER_TOO_SMALL);
+              assert(out_len == 14);
+
+              out_len = 123;
+              rc = babelea_draft_propose(NULL, 0, (const uint8_t *)pfx, strlen(pfx), out, sizeof(out), &out_len);
+              assert(rc == BABELEA_ERR_NULL_PTR);
+              assert(out_len == 0);
+
+              uint8_t bits[BABELEA_VOCAB_200K_BYTES];
+              uint8_t allow[32];
+              memset(allow, 0, sizeof(allow));
+              allow['A' / 8] |= (uint8_t)(1u << ('A' % 8));
+              rc = babelea_dfa_vocab_mask(bits, sizeof(bits), allow, sizeof(allow));
+              assert(rc == BABELEA_OK);
+              assert((bits['A' / 8] & (1u << ('A' % 8))) != 0);
+              assert((bits['B' / 8] & (1u << ('B' % 8))) == 0);
+
+              const size_t vocab_size = 200019;
+              uint8_t mbits[25003];
+              uint32_t table[256];
+              for (int i = 0; i < 256; i++) table[i] = UINT32_MAX;
+              table[(unsigned char)'1'] = 16u;
+              table[(unsigned char)'Z'] = 200018u;
+              memset(allow, 0, sizeof(allow));
+              allow['1' / 8] |= (uint8_t)(1u << ('1' % 8));
+              allow['Z' / 8] |= (uint8_t)(1u << ('Z' % 8));
+              rc = babelea_dfa_vocab_mask_mapped(mbits, sizeof(mbits), vocab_size, table, allow, sizeof(allow));
+              assert(rc == BABELEA_OK);
+              assert((mbits[16 / 8] & (1u << (16 % 8))) != 0);
+              assert((mbits[49 / 8] & (1u << (49 % 8))) == 0);
+              assert((mbits[200018 / 8] & (1u << (200018 % 8))) != 0);
+
+              printf("C11 ABI PASS\n");
+              return 0;
+          }
+          EOF
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude "$work/test_ffi.c" target/release/libbab.a -lpthread -ldl -lm -o "$work/test_ffi"
+          "$work/test_ffi"
+
+  wasm32:
+    name: Test (wasm32-unknown-unknown + Node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check wasm32 library build
+        run: cargo check --lib --target wasm32-unknown-unknown
+
+      - name: Execute wasm32 probe in Node.js
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$PWD"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/src"
+          cat > "$work/Cargo.toml" <<EOF
+          [package]
+          name = "bab-wasm-probe"
+          version = "0.1.0"
+          edition = "2021"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          bab = { package = "babelea-rewrite", path = "$repo" }
+          EOF
+          cat > "$work/src/lib.rs" <<'EOF'
+          use bab::facts::{Fact, FactStore, TrustTier, WriteConfig};
+          use bab::federated::{epistemic_diff, FactSnapshot};
+          use bab::kernel::Acc;
+          use bab::lex::{fit_tokens, Lexer};
+          use bab::memory::repack::{build_repack_query, CheckpointKind};
+          use bab::memory::session::{SessionCandidate, SessionConfig, SessionPacker};
+          use bab::proof::{issue_proof, sigma_bench, verify_proof, IssueProofRequest, ProofSpan, VerifyProofRequest};
+          use bab::reasoning::{reason, ReasoningConfig};
+          use bab::spanmdl::{SpanIndex, SpanQuery, SpanRecord};
+          use bab::whatif::{what_if_evaluate, AtomKind, WhatIfFact};
+
+          #[no_mangle]
+          pub extern "C" fn probe_all() -> i32 {
+              let mut lex = Lexer::new();
+              if lex.terms("キャッシュの鍵を金曜に更新".as_bytes()).is_empty() { return 1; }
+              if fit_tokens(b"Hello, world!", 10).1 != 4 { return 2; }
+              let mut acc = Acc::default();
+              acc.reset(64);
+              acc.accumulate(0, &[10], &[200], 1000);
+              let mut hits = vec![];
+              acc.scan(0, 64, 16384, 8192, 100, &mut hits);
+              if hits.is_empty() { return 3; }
+              if bab::text::today() != 0 { return 4; }
+              let bsrc = b"Alice works in Tokyo.\nBob lives in Osaka.\n";
+              let issued = match issue_proof(bsrc, &IssueProofRequest {
+                  manifest_gen: 1,
+                  as_of_day: 20000,
+                  unsat_checked: false,
+                  spans: vec![ProofSpan { fact_id: 1, byte_start: 0, byte_len: 21, trust_tier: 2, flags: 0 }],
+              }) {
+                  Ok(p) => p,
+                  Err(_) => return 5,
+              };
+              let vr = verify_proof(&issued.cert, bsrc, &VerifyProofRequest {
+                  expected_merkle_root: Some(issued.merkle_root),
+                  expected_commitment: Some(issued.commitment),
+                  manifest_gen: Some(1),
+                  as_of_day: None,
+                  min_trust_tier: 1,
+                  require_unsat_checked: false,
+                  cited_pages_only: false,
+                  revoked_fact_ids: vec![],
+                  live_trust_tiers: vec![(1, 2)],
+              });
+              if !vr.valid { return 6; }
+              if !sigma_bench(1365909542).all_passed { return 7; }
+              let mut fs = FactStore::new(WriteConfig::default());
+              fs.apply_write(Fact::statement(1, "Alice lives in Tokyo.", "p", 20000, TrustTier::L2Verified));
+              if reason(&fs, "Where does Alice live?", &ReasoningConfig::default()).premise.is_empty() { return 8; }
+              let mut si = SpanIndex::new();
+              si.push(SpanRecord::new("1", "Deploy key rotates Friday."));
+              if si.search(&SpanQuery::new("When does deploy key rotate?", 100)).spans.is_empty() { return 9; }
+              let wi = what_if_evaluate(
+                  &[WhatIfFact { id: 1, atom: AtomKind::Equality { slot: "a|is".into(), value: "B".into(), label: "f1".into() } }],
+                  &[WhatIfFact { id: 2, atom: AtomKind::Equality { slot: "a|is".into(), value: "C".into(), label: "f2".into() } }],
+              );
+              if wi.combined.sat { return 10; }
+              let d = epistemic_diff(
+                  &[FactSnapshot { id: 1, slot_key: "s".into(), text: "a".into(), trust_tier: 1, valid_from: None, superseded: false }],
+                  &[],
+              );
+              if d.removed.len() != 1 { return 11; }
+              let mut packer = SessionPacker::new(SessionConfig::default());
+              if packer.pack_turn("hello", &[SessionCandidate { fact_id: 1, text: "hello".into(), score: 1.0, version: 1 }]).pack_text.is_empty() { return 12; }
+              if build_repack_query("req", &["st".into()], "next", CheckpointKind::StageBoundary).is_empty() { return 13; }
+              0
+          }
+          EOF
+          cargo build --manifest-path "$work/Cargo.toml" --target wasm32-unknown-unknown --release
+          node -e '
+            const fs = require("fs");
+            const bytes = fs.readFileSync(process.argv[1]);
+            WebAssembly.instantiate(bytes).then(({ instance }) => {
+              const rc = instance.exports.probe_all();
+              console.log("WASM32 NODE PROBE rc=" + rc);
+              process.exit(rc);
+            }).catch((err) => { console.error(err); process.exit(99); });
+          ' "$work/target/wasm32-unknown-unknown/release/bab_wasm_probe.wasm"
