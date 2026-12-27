@@ -12,7 +12,7 @@ use crate::memory::session::{
     PreconsciousTracker, Retirement, SessionCandidate, SessionConfig, SessionPacker, SourcedCandidate,
     SourcedRetirement, TurnPack,
 };
-use crate::memory::{self, MemoryConfig, MemoryIndex, MemoryPack, MemoryTurn};
+use crate::memory::{self, MemoryIndex, MemoryTurn};
 use crate::reasoning::{self, Reasoning, ReasoningConfig};
 use crate::search::Options;
 use crate::serve::{Memory, Visible};
@@ -969,33 +969,6 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         let n = turns.active_count();
         self.state.turns = Some(turns);
         Ok(n)
-    }
-
-    pub fn memory_pack(&mut self, q: &str, mut config: MemoryConfig) -> Result<MemoryPack> {
-        self.state.refresh_turns(&self.memory.borrow().main)?;
-        config.phonetic_weight = self.state.weight();
-        Ok(self.state.turns.get_or_insert_default().query(q, &config))
-    }
-
-    pub fn hybrid_pack(
-        &mut self,
-        q: &str,
-        opt: &QueryOptions,
-        ratio: f64,
-        day: i32,
-    ) -> Result<(Vec<Evidence>, MemoryPack)> {
-        let m = self.memory_pack(
-            q,
-            MemoryConfig { budget_tokens: (opt.budget as f64 * ratio) as u32, today: Some(day), ..Default::default() },
-        )?;
-        let k = self.query(
-            q,
-            &QueryOptions {
-                budget: opt.budget.saturating_sub(m.total_tokens + u32::from(!m.pack_text.is_empty())),
-                ..opt.clone()
-            },
-        )?;
-        Ok((k, m))
     }
 
     fn retrieval_inputs(&mut self) -> Result<(&mut RetrievalIndexes, &FactStore, &MemoryIndex)> {

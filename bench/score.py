@@ -1,4 +1,4 @@
-"""Score the output of examples/eval.rs or bench/upstream.rs.
+"""Score the output of examples/eval.rs.
 
 Usage: score.py <data> <output>
 

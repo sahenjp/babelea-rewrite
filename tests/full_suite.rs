@@ -157,7 +157,7 @@ fn all_advertised_tools_over_stdio() {
             string(t, "name").to_owned()
         })
         .collect::<BTreeSet<_>>();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 18);
     let body = "Orion gateway uses CacheServer42 in Tokyo.";
     let saved = s.call("upsert", obj! {"text"=>body,"trust_tier"=>"L2Verified","pack"=>"ops"});
     assert_eq!(string(&saved, "fact_id"), "1");
@@ -191,18 +191,10 @@ fn all_advertised_tools_over_stdio() {
     let appended =
         s.call("memory_append", obj! {"session_id"=>"s","turn_id"=>"t","text"=>"Orion gateway backup is Osaka."});
     assert_eq!(count(&appended, "memory_turns"), 1);
-    for name in ["memory_pack", "hybrid_pack"] {
-        let r =
-            s.call(name, obj! {"query"=>"Orion gateway backup","budget_tokens"=>120u64,"max_excerpt_tokens"=>48u64});
-        assert!(string(&r, "pack_text").contains("Osaka"), "{r}");
-        assert!(count(&r, "total_tokens") <= 120);
-        if name == "hybrid_pack" {
-            assert!(string(&r, "pack_text").contains("Tokyo"))
-        }
-    }
     for name in ["chrono_pack", "span_search"] {
-        let r = s.call(name, obj! {"query"=>"Orion gateway", "budget_tokens"=>120u64});
-        assert!(string(&r, "pack_text").contains("Orion"), "{r}");
+        let r = s.call(name, obj! {"query"=>"Orion gateway backup CacheServer42", "budget_tokens"=>120u64});
+        let text = string(&r, "pack_text");
+        assert!(text.contains("Osaka") && text.contains("Tokyo"), "{r}");
         assert!(count(&r, "total_tokens") <= 120);
     }
     let w = obj! {"query"=>"Orion gateway","rustxng_url"=>endpoint(),"budget_tokens"=>50u64};
@@ -234,8 +226,11 @@ fn all_advertised_tools_over_stdio() {
     let mut s = d.server(&[]);
     let r = s.call("stats", obj! {});
     assert_eq!((count(&r, "total_live"), count(&r, "base_dead"), count(&r, "memory_turns")), (0, 1, 1));
-    assert!(string(&s.call("memory_pack", obj! {"query"=>"backup","max_excerpt_tokens"=>60u64}), "pack_text")
-        .contains("Osaka"));
+    for name in ["chrono_pack", "span_search"] {
+        let r = s.call(name, obj! {"query"=>"Orion gateway backup"});
+        assert!(string(&r, "pack_text").contains("Osaka"), "{r}");
+        assert!(!string(&r, "pack_text").contains("Tokyo"), "{r}");
+    }
 }
 
 #[test]
@@ -695,7 +690,7 @@ fn legacy_json_sidecars_are_read_then_replaced() {
     assert!(query_pack(&d, &[], "Orion gateway").contains("Tokyo"));
     assert!(!d.0.join("main.bfacts").exists(), "a read must not migrate");
     let mut s = d.server(&[]);
-    assert!(string(&s.call("memory_pack", obj! {"query"=>"pager code"}), "pack_text").contains("4411"));
+    assert!(string(&s.call("chrono_pack", obj! {"query"=>"pager code"}), "pack_text").contains("4411"));
     s.call("memory_append", obj! {"session_id"=>"s","turn_id"=>"2","text"=>"The door code is 7788."});
     upsert(&mut s, "Lunar gateway runs in Osaka.", "L2Verified");
     drop(s);
@@ -705,7 +700,7 @@ fn legacy_json_sidecars_are_read_then_replaced() {
     let (saved, _) = FactStore::from_binary(&std::fs::read(d.0.join("main.bfacts")).unwrap()).unwrap();
     assert_eq!(saved.effective_tier(1), Some(TrustTier::L2Verified));
     let mut s = d.server(&[]);
-    let r = s.call("memory_pack", obj! {"query"=>"pager door code","budget_tokens"=>200u64});
+    let r = s.call("span_search", obj! {"query"=>"pager door code","budget_tokens"=>200u64});
     assert!(string(&r, "pack_text").contains("4411") && string(&r, "pack_text").contains("7788"));
 }
 
@@ -964,12 +959,23 @@ fn deleting_a_fact_deletes_its_turns() {
     let body = r#"{"session_id":"work","text":"The Orion secret is Zanzibar. Lunar base is grey."}"#;
     success(d.run(BAB, &["hook", "ingest", "main", "--trust-tier", "L2Verified"], body));
     let mut s = d.server(&[]);
-    let ask = obj! {"query"=>"Orion secret","max_excerpt_tokens"=>64u64,"budget_tokens"=>200u64};
-    assert!(string(&s.call("memory_pack", ask.clone()), "pack_text").contains("Zanzibar"));
-    s.call("memory_append", obj! {"session_id"=>"s","turn_id"=>"t","text"=>"Orion secret again: Zanzibar.","fact_id"=>"1"});
+    let ask = obj! {"query"=>"Orion secret","budget_tokens"=>200u64};
+    let tools = ["chrono_pack", "span_search"];
+    for name in tools {
+        assert!(string(&s.call(name, ask.clone()), "pack_text").contains("Zanzibar"));
+    }
+    let before = count(&s.call("stats", obj! {}), "memory_turns");
+    assert!(before > 0);
+    let appended = s.call(
+        "memory_append",
+        obj! {"session_id"=>"s","turn_id"=>"t","text"=>"Orion secret again: Zanzibar.","fact_id"=>"1"},
+    );
+    assert_eq!(count(&appended, "memory_turns"), before + 1);
     s.call("tombstone", obj! {"fact_id"=>"1"});
-    assert!(!string(&s.call("memory_pack", ask.clone()), "pack_text").contains("Zanzibar"));
-    assert!(!string(&s.call("hybrid_pack", ask), "pack_text").contains("Zanzibar"));
+    assert!(count(&s.call("stats", obj! {}), "memory_turns") < before);
+    for name in tools {
+        assert!(!string(&s.call(name, ask.clone()), "pack_text").contains("Zanzibar"));
+    }
     drop(s);
     for file in ["main.bturns", "main.bfacts"] {
         let bytes = std::fs::read(d.0.join(file)).unwrap();

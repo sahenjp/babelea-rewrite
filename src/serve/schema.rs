@@ -45,11 +45,10 @@ fn property(key: &str) -> Json {
         | "check_engine_liveness"
         | "require_unsat_checked"
         | "full_source_audit" => "boolean",
-        "memory_ratio" | "resident_ratio" | "dedup_threshold" => "number",
+        "resident_ratio" | "dedup_threshold" => "number",
         "budget_tokens"
         | "delta_budget_tokens"
         | "excerpt_tokens"
-        | "max_excerpt_tokens"
         | "top_k"
         | "day"
         | "query_day"
@@ -112,13 +111,6 @@ pub(super) fn tools() -> Json {
             "Record an episodic turn, optionally linked to a fact.",
             "session_id turn_id text",
             "session_id turn_id text day fact_id",
-        ),
-        tool("memory_pack", "Recall relevant turns.", "query", "query query_day budget_tokens max_excerpt_tokens"),
-        tool(
-            "hybrid_pack",
-            "Share one budget between facts and turns.",
-            "query",
-            "query query_day budget_tokens memory_ratio anchors facet dedup dedup_threshold",
         ),
         tool(
             "chrono_pack",

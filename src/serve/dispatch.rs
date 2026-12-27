@@ -1,11 +1,7 @@
 use super::{stats, Memory};
 use crate::engine::{bounded, pack_hits, BabeleaEngine, Evidence, QueryOptions};
 use crate::facts::{Fact, TrustTier};
-use crate::memory::{
-    repack::build_repack_query,
-    session::SessionConfig,
-    MemoryConfig, MemoryTurn,
-};
+use crate::memory::{repack::build_repack_query, session::SessionConfig, MemoryTurn};
 use crate::spanmdl::SpanQuery;
 use crate::{json::Json, obj, text};
 use std::borrow::BorrowMut;
@@ -122,8 +118,6 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
             "compact" => silent(self.tool_compact(&a))?,
             "stats" => (Some(stats(self.memory.borrow_mut())?), self.stats()?),
             "memory_append" => silent(self.tool_memory_append(&a))?,
-            "memory_pack" => silent(self.tool_memory_pack(&a))?,
-            "hybrid_pack" => silent(self.tool_hybrid_pack(&a))?,
             "chrono_pack" => silent(self.tool_chrono_pack(&a))?,
             "span_search" => silent(self.tool_span_search(&a))?,
             "preconscious" => silent(self.tool_preconscious(&a))?,
@@ -290,37 +284,6 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         };
         let n = self.memory_append(turn, a.get("fact_id").map(fact_id).transpose()?)?;
         Ok(obj! {"turn_index"=>n.saturating_sub(1) as u64,"memory_turns"=>n as u64})
-    }
-
-    fn tool_memory_pack(&mut self, a: &Args) -> Result<Json> {
-        let m = self.memory_pack(
-            a.need("query")?,
-            MemoryConfig {
-                budget_tokens: a.tokens("budget_tokens", 500)?,
-                max_excerpt_tokens: a.tokens("max_excerpt_tokens", 8)?,
-                today: Some(a.day("query_day")?),
-                ..Default::default()
-            },
-        )?;
-        let hits = array(
-            m.hits
-                .into_iter()
-                .map(|h| obj! {"session_id"=>h.session,"turn_id"=>h.turn_id,"text"=>h.text,"score"=>number(h.score)}),
-        );
-        Ok(
-            obj! {"pack_text"=>m.pack_text,"total_tokens"=>m.total_tokens as u64,"passthrough"=>m.passthrough,"hits"=>hits},
-        )
-    }
-
-    fn tool_hybrid_pack(&mut self, a: &Args) -> Result<Json> {
-        let opt = a.options(500, 16, false)?;
-        let (k, m) =
-            self.hybrid_pack(a.need("query")?, &opt, a.ratio("memory_ratio", 0.5, 0., 1.)?, a.day("query_day")?)?;
-        let (kb, kt) = pack_hits(&k, opt.budget);
-        let (pack, total) = bounded(format!("{kb}\n{}", m.pack_text).trim(), opt.budget);
-        Ok(
-            obj! {"pack_text"=>pack,"total_tokens"=>total as u64,"knowledge_tokens"=>kt as u64,"memory_tokens"=>m.total_tokens as u64,"knowledge_hits"=>k.len() as u64,"memory_hits"=>m.hits.len() as u64},
-        )
     }
 
     fn tool_preconscious(&mut self, a: &Args) -> Result<Json> {

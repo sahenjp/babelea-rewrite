@@ -55,13 +55,13 @@ bab serve memory.bab --mount code:project=project.bab
 
 ## MCP
 
-stdio の JSON-RPC 2.0 で 20 ツールを提供します。各名前の先頭に `babelea_` を付けます。
+stdio の JSON-RPC 2.0 で 18 ツールを提供します。各名前の先頭に `babelea_` を付けます。
 
 | 用途 | ツール |
 |---|---|
 | 検索と推論 | `query`、`reason`、`repack`、`stigmergy`、`web_search` |
 | 保存と管理 | `upsert`、`tombstone`、`compact`、`stats` |
-| 会話とセッション | `memory_append`、`memory_pack`、`hybrid_pack`、`session_turn`、`preconscious` |
+| 会話とセッション | `memory_append`、`session_turn`、`preconscious` |
 | 時系列と原文の検索 | `chrono_pack`、`span_search` |
 | 証明と検査 | `issue_proof`、`verify_proof`、`sigma_capabilities`、`sigma_bench` |
 
@@ -127,14 +127,15 @@ Linux x86-64、5,000件の合成データでのコマンド1回の時間（15回
 - 上限 8 は Babelea の公表値と同じ条件です。1件を8トークンに切って約55件詰めるため、回収率は高く出ますが、読んで役に立つ長さではありません。
 - LoCoMo の上限 160 と LongMemEval-S の上限 8 では、本実装がわずかに下回ります。
 
-旧版の測定手順と記録（`bench/results.txt`）
+旧版の回収率と検索時間の表は `python bench/table.py bench/results.txt` で再生成できます。
+現行版の測定には次のコマンドを使います。`bench/files.sh` は `bab` 単体で Markdown の索引作成時間、索引サイズ、検索時間を測ります。
 
 ```bash
+mkdir -p data out
 python bench/convert.py locomo locomo10.json data/loco.c   # ほかの種類と入手先はファイル冒頭
-cargo build --release --examples
-bench/run.sh new target/release/examples/eval data out     # Babelea 側は bench/upstream.rs
-python bench/table.py bench/results.txt                    # README の表を生成
-bench/files.sh target/release/bab /path/to/babelea /path/to/rfcs work "async fn in traits"
+cargo build --release --bins --examples
+bench/run.sh new target/release/examples/eval data out     # 4 種類のデータセットが必要
+bench/files.sh target/release/bab rfcs work "async fn in traits"
 ```
 
 ## 仕組み
@@ -164,4 +165,4 @@ bench/files.sh target/release/bab /path/to/babelea /path/to/rfcs work "async fn 
 
 ## ライセンス
 
-MIT。語幹化の規則と順位付けの考え方は Babelea（Copyright (c) 2026 deshihito）に、語彙は OpenAI の tiktoken（MIT）に基づきます。ChronoResonance には [chronostate-core の MIT ライセンス](src/memory/chrono/LICENSE) が適用されます。
+[MIT ライセンス](LICENSE)。語幹化の規則と順位付けの考え方は Babelea（Copyright (c) 2026 deshihito）に、語彙は OpenAI の tiktoken（MIT）に基づきます。ChronoResonance には [chronostate-core の MIT ライセンス](src/memory/chrono/LICENSE)（Copyright (c) 2026 sahenjp）が適用されます。
