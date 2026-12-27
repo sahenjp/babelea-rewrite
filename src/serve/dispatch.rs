@@ -2,11 +2,11 @@ use super::{stats, Memory};
 use crate::engine::{bounded, pack_hits, BabeleaEngine, Evidence, QueryOptions};
 use crate::facts::{Fact, TrustTier};
 use crate::memory::{
-    neveremem::{IngestOpts, InjectOpts},
     repack::build_repack_query,
     session::SessionConfig,
     MemoryConfig, MemoryTurn,
 };
+use crate::spanmdl::SpanQuery;
 use crate::{json::Json, obj, text};
 use std::borrow::BorrowMut;
 use std::io::{Error, ErrorKind, Result};
@@ -124,7 +124,8 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
             "memory_append" => silent(self.tool_memory_append(&a))?,
             "memory_pack" => silent(self.tool_memory_pack(&a))?,
             "hybrid_pack" => silent(self.tool_hybrid_pack(&a))?,
-            "neveremem_ingest" | "neveremem_inject" | "neveremem_decay" => silent(self.neveremem(name, &a))?,
+            "chrono_pack" => silent(self.tool_chrono_pack(&a))?,
+            "span_search" => silent(self.tool_span_search(&a))?,
             "preconscious" => silent(self.tool_preconscious(&a))?,
             "stigmergy" => silent(self.tool_stigmergy(&a))?,
             "web_search" => silent(self.web_search(args))?,
@@ -347,51 +348,43 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         "intrinsic_premise"=>r.intrinsic_premise.as_str(),"pack_text"=>r.intrinsic_premise})
     }
 
-    fn neveremem(&mut self, name: &str, a: &Args) -> Result<Json> {
-        let root = self.state.config.mem_repo.as_ref().ok_or_else(|| bad("configure --mem-repo first"))?;
-        if let Some(p) = a.string("repo_dir")? {
-            if Path::new(p).canonicalize()? != root.canonicalize()? {
-                return Err(bad("repo_dir must match --mem-repo"));
+    fn tool_chrono_pack(&mut self, a: &Args) -> Result<Json> {
+        let day = a.get("query_day").map(|_| a.day("query_day")).transpose()?;
+        let pack = self.chrono_pack(a.need("query")?, a.tokens("budget_tokens", 500)?, day)?;
+        let hits = array(pack.turns.iter().map(|hit| {
+            let t = hit.turn;
+            obj! {
+                "fact_id"=>t.fact_id.map_or(Json::Null, |id| id.to_string().into()),
+                "session_id"=>t.session_id.as_str(), "turn_id"=>t.id.as_str(), "speaker"=>t.speaker.as_str(),
+                "date"=>t.date.map_or(Json::Null, |d| d.to_string().into()),
+                "text"=>hit.excerpt.unwrap_or(&t.text), "score"=>number(hit.score)
             }
-        }
-        let day = match a.string("today")? {
-            Some(d) => text::iso_day(d).filter(|_| d.len() == 10).ok_or_else(|| bad("invalid today"))?,
-            None => text::today(),
-        };
-        Ok(match name {
-            "neveremem_ingest" => {
-                let salience = a.uint("salience", 5)?;
-                if !(1..=5).contains(&salience) {
-                    return Err(bad("invalid salience"));
-                }
-                let r = self.neveremem_ingest(
-                    a.need("text")?,
-                    &IngestOpts {
-                        salience: salience as u8,
-                        force_core: a.flag("force_core", false)?,
-                        pin: a.flag("pin", false)?,
-                        audience: a.string("audience")?.unwrap_or("global").into(),
-                        ..IngestOpts::new(day)
-                    },
-                )?;
-                obj! {"created_ids"=>array(r.created_ids),"updated_ids"=>array(r.updated_ids),"superseded_ids"=>array(r.superseded_ids),"total_active"=>r.total_active as u64}
-            }
-            "neveremem_inject" => {
-                let r = self.neveremem_inject(
-                    a.need("query")?,
-                    &InjectOpts {
-                        budget_tokens: a.tokens("budget_tokens", 100)?,
-                        today: day,
-                        audience: a.string("audience")?.map(str::to_owned),
-                        max_slots: a.uint("max_slots", 8)?.clamp(1, 4096) as usize,
-                    },
-                )?;
-                obj! {"passthrough"=>r.passthrough,"pack_text"=>r.pack_text,"core_fused"=>r.core_fused,"items"=>array(r.items),"grounded_items"=>array(r.grounded_items),"slots"=>array(r.slots),"settled_flags"=>array(r.settled_flags),"used_tokens"=>r.used_tokens as u64,"selected_ids"=>array(r.selected_ids)}
-            }
-            _ => {
-                let r = self.neveremem_decay(day)?;
-                obj! {"updated_count"=>r.updated_count as u64,"archived_count"=>r.archived_count as u64,"total_active"=>r.total_active as u64}
-            }
+        }));
+        Ok(obj! {
+            "passthrough"=>pack.context.is_empty(), "pack_text"=>pack.context,
+            "total_tokens"=>pack.estimated_tokens as u64, "hits"=>hits
+        })
+    }
+
+    fn tool_span_search(&mut self, a: &Args) -> Result<Json> {
+        let mut query = SpanQuery::new(a.need("query")?, a.tokens("budget_tokens", 500)?);
+        query.as_of = Some(a.day("query_day")?);
+        query.max_spans = a.uint("max_spans", query.max_spans as u64)?.min(4096) as usize;
+        query.max_span_tokens = a.tokens("max_span_tokens", query.max_span_tokens)?;
+        query.neighbor_turns = a.flag("neighbor_turns", query.neighbor_turns)?;
+        query.ground_dates = a.flag("ground_dates", query.ground_dates)?;
+        let pack = self.span_search(&query)?;
+        let spans = array(pack.spans.into_iter().map(|s| obj! {
+            "source"=>s.source, "record_id"=>s.record_id, "text"=>s.text, "rendered"=>s.rendered,
+            "byte_start"=>s.bytes.start as u64, "byte_end"=>s.bytes.end as u64, "line"=>s.line as u64,
+            "role"=>format!("{:?}", s.role), "gain_bits"=>number(s.gain_bits)
+        }));
+        let coverage = pack.coverage;
+        Ok(obj! {
+            "pack_text"=>pack.packed, "total_tokens"=>pack.total_tokens as u64, "spans"=>spans,
+            "verdict"=>format!("{:?}", coverage.verdict), "confidence"=>number(coverage.confidence),
+            "missing"=>array(coverage.missing), "explained_bits"=>number(coverage.explained_bits),
+            "total_bits"=>number(coverage.total_bits)
         })
     }
 }

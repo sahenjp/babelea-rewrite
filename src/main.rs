@@ -28,7 +28,7 @@ bab - token-budget memory for LLM agents
   (add, rm, import, query, stats, hook, inspect and query-pack also take --wal FILE)
   bab import <store> <file.jsonl|->                  add notes, one JSON object per line
   bab query <store> <query> [--budget N] [--excerpt N] [--plain] [--mount NAME=STORE]...
-  bab serve <store> [--mount [domain:]name=FILE]... [--mem-repo DIR] [--no-phonetic]
+  bab serve <store> [--mount [domain:]name=FILE]... [--no-phonetic]
             [--phonetic-weight F] [--stigmergy-max-waves N] [--auto-compact N]
             [--wal FILE] [--tombstone FILE]
   bab hook  <store> [--budget N] [--mount NAME=STORE]...    Claude Code hook, event on stdin
@@ -322,7 +322,6 @@ fn run() -> Result<()> {
                 argv,
                 &[
                     "mount",
-                    "mem-repo",
                     "no-phonetic",
                     "phonetic-weight",
                     "stigmergy-max-waves",
@@ -344,7 +343,6 @@ fn run() -> Result<()> {
                 phonetic_enabled: !a.has("no-phonetic"),
                 phonetic_weight: weight,
                 stigmergy_max_waves: a.number("stigmergy-max-waves")?.unwrap_or(3).clamp(1, 5) as usize,
-                mem_repo: a.option("mem-repo").map(PathBuf::from),
                 auto_compact: a.number("auto-compact")?.map(|n| n as usize),
                 ..Default::default()
             };

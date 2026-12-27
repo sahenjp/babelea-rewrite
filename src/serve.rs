@@ -122,6 +122,9 @@ impl Memory {
             }
         }
         self.hidden = hidden;
+        if unvetted.iter().all(|&u| !u) {
+            return Ok(self.search(q, opt, labels).0);
+        }
         loop {
             let (pack, views) = self.search(q, opt, labels);
             let quarantined: Vec<(usize, u32)> = pack

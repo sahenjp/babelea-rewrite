@@ -6,7 +6,7 @@ use crate::federated::{self, ShardEntry, ShardRecord, ShardSource, StigmergyResu
 use crate::index::{Doc, Input};
 use crate::json::Json;
 use crate::lex::fit_tokens;
-use crate::memory::neveremem::{DecayReport, IngestOpts, IngestReport, InjectOpts, InjectReport, NeverememRepo};
+use crate::memory::chrono;
 use crate::memory::repack::{ModalCandidate, ModalConfig, ModalPackResult, ModalPacker};
 use crate::memory::session::{
     PreconsciousTracker, Retirement, SessionCandidate, SessionConfig, SessionPacker, SourcedCandidate,
@@ -16,6 +16,7 @@ use crate::memory::{self, MemoryConfig, MemoryIndex, MemoryPack, MemoryTurn};
 use crate::reasoning::{self, Reasoning, ReasoningConfig};
 use crate::search::Options;
 use crate::serve::{Memory, Visible};
+use crate::spanmdl::{SpanIndex, SpanPack, SpanQuery, SpanRecord};
 pub use crate::store::sidecar;
 use crate::store::{Log, Store};
 use crate::sys::{crc32c, file_identity_handle, replace_file, Map};
@@ -31,7 +32,6 @@ pub struct EngineConfig {
     pub phonetic_enabled: bool,
     pub phonetic_weight: f32,
     pub stigmergy_max_waves: usize,
-    pub mem_repo: Option<PathBuf>,
     pub auto_compact: Option<usize>,
     pub default_bsrc_path: Option<PathBuf>,
     pub allow_bproof_verifier: bool,
@@ -44,7 +44,6 @@ impl Default for EngineConfig {
             phonetic_enabled: true,
             phonetic_weight: 0.65,
             stigmergy_max_waves: 3,
-            mem_repo: None,
             auto_compact: None,
             default_bsrc_path: None,
             allow_bproof_verifier: true,
@@ -67,11 +66,28 @@ pub struct EngineState {
     pub sessions: HashMap<String, SessionPacker>,
     session_order: VecDeque<String>,
     pub tracker: PreconsciousTracker,
-    pub repo: Option<NeverememRepo>,
+    retrieval: RetrievalIndexes,
     pub tombstone_path: Option<PathBuf>,
     revision: (u64, u64, u64, u64),
     facts_file: Stamp,
     turns_file: Stamp,
+}
+
+#[derive(Default)]
+struct RetrievalIndexes {
+    revision: (u64, u64, u64, u64),
+    facts_file: Stamp,
+    turns_file: Stamp,
+    chrono: Option<Box<chrono::ChronoStateEngine>>,
+    spans: Option<Box<SpanIndex>>,
+}
+
+fn visible_facts(facts: &FactStore) -> impl Iterator<Item = &Fact> {
+    facts.facts().filter(|f| f.id & DERIVED_BIT == 0 && facts.is_live(f.id) && !facts.is_challenger(f.id))
+}
+
+fn chrono_date(day: i32) -> Result<chrono::Date> {
+    chrono::Date::from_day(day).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "date outside years 1..=9999"))
 }
 
 // Inodes can be reused, so include the embedded write counter.
@@ -367,7 +383,7 @@ pub(crate) fn load_facts(s: &Store) -> Result<FactStore> {
 impl EngineState {
     pub(crate) fn open(mem: &Memory, config: EngineConfig) -> Result<Self> {
         Ok(Self {
-            repo: config.mem_repo.as_deref().map(NeverememRepo::open).transpose()?,
+            retrieval: RetrievalIndexes::default(),
             facts_file: (None, 0),
             turns_file: (None, 0),
             facts: None,
@@ -441,7 +457,7 @@ impl EngineState {
             None => load_turns(store.path())?,
         };
         self.turns_file = current;
-        let n = turns.stats().active_turns;
+        let n = turns.active_count();
         self.turns = Some(turns);
         Ok(n)
     }
@@ -950,7 +966,7 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         let mut turns = load_turns(store.path())?;
         turns.ingest_with_fact_id(turn, fact_id);
         self.state.turns_file = save_sidecar(store.path(), TURNS, |revision| turns.to_binary(revision))?;
-        let n = turns.stats().active_turns;
+        let n = turns.active_count();
         self.state.turns = Some(turns);
         Ok(n)
     }
@@ -982,20 +998,75 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         Ok((k, m))
     }
 
-    fn repo(&mut self) -> Result<&mut NeverememRepo> {
-        self.state.repo.as_mut().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "configure --mem-repo first"))
+    fn retrieval_inputs(&mut self) -> Result<(&mut RetrievalIndexes, &FactStore, &MemoryIndex)> {
+        let mem = self.memory.borrow_mut();
+        mem.main.refresh()?;
+        let state = &mut self.state;
+        state.ensure(&mem.main)?;
+        state.refresh_turns(&mem.main)?;
+        let cache = &mut state.retrieval;
+        if (cache.revision, cache.facts_file, cache.turns_file) != (state.revision, state.facts_file, state.turns_file) {
+            *cache = RetrievalIndexes {
+                revision: state.revision,
+                facts_file: state.facts_file,
+                turns_file: state.turns_file,
+                ..Default::default()
+            };
+        }
+        Ok((cache, state.facts.as_ref().unwrap(), state.turns.as_ref().unwrap()))
     }
 
-    pub fn neveremem_ingest(&mut self, text: &str, opts: &IngestOpts) -> Result<IngestReport> {
-        self.repo()?.ingest(text, opts)
+    /// Grounds relative dates and excludes records after the optional query day.
+    pub fn chrono_pack(&mut self, q: &str, budget: u32, query_day: Option<i32>) -> Result<chrono::SearchResult<'_>> {
+        let as_of = query_day.map(chrono_date).transpose()?;
+        let (cache, facts, turns) = self.retrieval_inputs()?;
+        if cache.chrono.is_none() {
+            let mut engine = chrono::ChronoStateEngine::new();
+            for t in turns.visible_turns() {
+                let (prefix, body) = text::split_speaker(&t.text);
+                let speaker = t.speaker.as_deref().or(prefix).unwrap_or("user");
+                let body = if prefix == Some(speaker) { body } else { &t.text };
+                engine.append_turn(chrono::Turn::new(
+                    &t.turn_id, &t.session, speaker, body, Some(chrono_date(t.day)?),
+                ));
+            }
+            // Independent facts must never become adjacent dialogue turns.
+            for f in visible_facts(facts) {
+                let label = format!("#{}", f.id);
+                let (speaker, body) = text::split_speaker(&f.text);
+                let mut turn = chrono::Turn::new(
+                    f.id.to_string(), &label, speaker.unwrap_or(&label), body, Some(chrono_date(f.recorded_at)?),
+                );
+                turn.fact_id = Some(f.id);
+                engine.append_session([turn]);
+            }
+            cache.chrono = Some(Box::new(engine));
+        }
+        Ok(cache.chrono.as_ref().unwrap().query_at(q, budget as usize, as_of))
     }
 
-    pub fn neveremem_inject(&mut self, query: &str, opts: &InjectOpts) -> Result<InjectReport> {
-        Ok(self.repo()?.inject(query, opts))
-    }
-
-    pub fn neveremem_decay(&mut self, today: i32) -> Result<DecayReport> {
-        self.repo()?.decay(today)
+    /// Returns byte ranges in the original stored fact or turn text.
+    pub fn span_search(&mut self, query: &SpanQuery) -> Result<SpanPack> {
+        let (cache, facts, turns) = self.retrieval_inputs()?;
+        let index = cache.spans.get_or_insert_with(|| {
+            let mut index = SpanIndex::new();
+            index.extend(visible_facts(facts).map(|f| SpanRecord {
+                id: f.id.to_string(),
+                source: "fact".into(),
+                session: None,
+                day: Some(f.recorded_at),
+                text: f.text.clone(),
+            }));
+            index.extend(turns.visible_turns().map(|t| SpanRecord {
+                id: t.turn_id.clone(),
+                source: format!("turn:{}", t.session),
+                session: Some(t.session.clone()),
+                day: Some(t.day),
+                text: t.text.clone(),
+            }));
+            Box::new(index)
+        });
+        Ok(index.search(query))
     }
 
     pub fn session_turn(

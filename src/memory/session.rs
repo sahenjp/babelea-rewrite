@@ -252,24 +252,25 @@ impl KvLedger {
     }
 
     fn resident_prefix_text(&self, budget: u32) -> (String, u32, HashSet<FactKey>) {
-        let mut lines = Vec::new();
+        let mut buf = String::new();
         let mut rendered = HashSet::new();
         let mut tokens = 0u32;
         for key in &self.resident_order {
             let Some(text) = self.resident_lines.get(key) else { continue };
-            let next = if lines.is_empty() {
-                text.clone()
-            } else {
-                format!("{}\n{text}", lines.join("\n"))
-            };
-            let (cut, tok) = fit_tokens(next.as_bytes(), budget);
-            if cut == next.len() && tok <= budget {
-                lines.push(text.clone());
+            let prev_len = buf.len();
+            if prev_len > 0 {
+                buf.push('\n');
+            }
+            buf.push_str(text);
+            let (cut, tok) = fit_tokens(buf.as_bytes(), budget);
+            if cut == buf.len() && tok <= budget {
                 rendered.insert(key.clone());
                 tokens = tok;
+            } else {
+                buf.truncate(prev_len);
             }
         }
-        (lines.join("\n"), tokens, rendered)
+        (buf, tokens, rendered)
     }
 }
 
@@ -521,7 +522,7 @@ impl SessionPacker {
                     .then_with(|| a.candidate.fact_id.cmp(&b.candidate.fact_id))
             });
 
-            let mut lines = Vec::new();
+            let mut prefix_text = String::new();
             let mut emitted = Vec::new();
             let mut keys = Vec::new();
             let mut pinned_keys = Vec::new();
@@ -533,16 +534,16 @@ impl SessionPacker {
                 if text.is_empty() {
                     continue;
                 }
-                let next = if lines.is_empty() {
-                    text.to_string()
-                } else {
-                    format!("{}\n{text}", lines.join("\n"))
-                };
-                let (cut, tok) = fit_tokens(next.as_bytes(), self.config.budget_tokens);
-                if cut != next.len() || tok > self.config.budget_tokens {
+                let prev_len = prefix_text.len();
+                if prev_len > 0 {
+                    prefix_text.push('\n');
+                }
+                prefix_text.push_str(text);
+                let (cut, tok) = fit_tokens(prefix_text.as_bytes(), self.config.budget_tokens);
+                if cut != prefix_text.len() || tok > self.config.budget_tokens {
+                    prefix_text.truncate(prev_len);
                     continue;
                 }
-                lines.push(text.to_string());
                 emitted.push(c.fact_id);
                 keys.push((sc.source.clone(), c.fact_id));
                 if sc.source.is_empty() {
@@ -553,7 +554,6 @@ impl SessionPacker {
                 self.ledger.record((sc.source.clone(), c.fact_id), text, c.version);
             }
 
-            let prefix_text = lines.join("\n");
             // Freeze Turn-1 bytes permanently; Turn >= 2 never mutates this buffer.
             self.ledger.pinned_prefix_bytes = prefix_text.as_bytes().to_vec();
             self.ledger.pinned_prefix_tokens = prefix_tokens;

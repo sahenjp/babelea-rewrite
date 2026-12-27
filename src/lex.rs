@@ -9,8 +9,8 @@ pub struct Term {
     pub end: u32,
 }
 
-/// 256 KiB of cached stems, sized for L2.
-const MEMO_BITS: u32 = 14;
+/// 64 KiB of cached stems: stays hot in L2 while leaving room for `VOCAB` and `dict`.
+const MEMO_BITS: u32 = 12;
 const WORD_MAX: usize = 32;
 /// Longest vocabulary entry considered, in bytes.
 const TOKEN_MAX: usize = 24;
@@ -44,23 +44,6 @@ const IRREGULAR: &str = "broke break broken break bought buy ate eat eaten eat s
     sung sing chose choos chosen choos spoke speak spoken speak fell fall fallen fall felt feel children \
     child mice mous teeth tooth feet foot";
 
-/// `(suffix, replacement, minimum word length, undouble)`, tried in order.
-#[rustfmt::skip]
-const SUFFIX: [(&str, &str, usize, bool); 36] = [
-    ("ational", "ate", 9, false), ("tional", "tion", 8, false), ("ization", "ize", 9, false),
-    ("fulness", "ful", 9, false), ("iveness", "ive", 9, false), ("ousness", "ous", 9, false),
-    ("ologist", "olog", 9, false), ("ology", "olog", 7, false), ("grapher", "graph", 9, false),
-    ("graphy", "graph", 8, false), ("ically", "ic", 8, false), ("ement", "", 7, false),
-    ("ation", "", 7, false), ("ition", "", 7, false), ("hood", "", 7, false),
-    ("ship", "", 7, false), ("ment", "", 6, false), ("ness", "", 6, false),
-    ("able", "", 6, false), ("ible", "", 6, false), ("ance", "", 6, false),
-    ("ence", "", 6, false), ("ical", "", 6, false), ("ious", "", 6, false),
-    ("tion", "", 6, false), ("sion", "", 6, false), ("ist", "", 5, false),
-    ("ism", "", 5, false), ("ity", "", 5, false), ("ive", "", 5, false),
-    ("ous", "", 5, false), ("ly", "", 5, false), ("er", "", 5, true),
-    ("or", "", 5, false), ("al", "", 5, false), ("ic", "", 5, false),
-];
-
 /// Instruction set chosen once per lexer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Isa {
@@ -89,13 +72,16 @@ impl Isa {
 /// Classifies 32 bytes at once.
 ///
 /// # Safety
-/// Both methods require the implementor's CPU features.
+/// All methods require the implementor's CPU features.
 trait Classify {
     /// The block with ASCII letters lowercased.
     type Low: Copy;
 
-    /// Returns the lowercased block and its alphanumeric and uppercase masks.
-    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32);
+    /// Returns `(low, alnum, upper, non_ascii)` masks for 32 bytes.
+    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32, u32);
+
+    /// Stores the 32 lowercased bytes into `dst`.
+    unsafe fn store_low(low: Self::Low, dst: &mut [u8; 32]);
 
     /// Returns the first `len <= 32` bytes, zero-filled.
     unsafe fn keep(low: Self::Low, len: usize) -> Word;
@@ -106,14 +92,19 @@ struct Scalar;
 impl Classify for Scalar {
     type Low = [u8; 32];
 
-    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32) {
-        let (mut low, mut alnum, mut upper) = (*b, 0, 0);
+    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32, u32) {
+        let (mut low, mut alnum, mut upper, mut non_ascii) = (*b, 0, 0, 0);
         for (i, c) in low.iter_mut().enumerate() {
+            non_ascii |= ((*c >= 0x80) as u32) << i;
             upper |= (c.is_ascii_uppercase() as u32) << i;
             c.make_ascii_lowercase();
             alnum |= (c.is_ascii_alphanumeric() as u32) << i;
         }
-        (low, alnum, upper)
+        (low, alnum, upper, non_ascii)
+    }
+
+    unsafe fn store_low(low: Self::Low, dst: &mut [u8; 32]) {
+        *dst = low;
     }
 
     unsafe fn keep(low: Self::Low, len: usize) -> Word {
@@ -130,7 +121,7 @@ impl Classify for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32) {
+    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32, u32) {
         use std::arch::x86_64::*;
 
         // Signed compares also reject every byte above 0x7f.
@@ -147,8 +138,20 @@ impl Classify for Avx2 {
             let up = in_range(v, b'A', b'Z');
             let low = _mm256_or_si256(v, _mm256_and_si256(up, _mm256_set1_epi8(0x20)));
             let alnum = _mm256_or_si256(in_range(low, b'a', b'z'), in_range(v, b'0', b'9'));
-            (low, _mm256_movemask_epi8(alnum) as u32, _mm256_movemask_epi8(up) as u32)
+            (
+                low,
+                _mm256_movemask_epi8(alnum) as u32,
+                _mm256_movemask_epi8(up) as u32,
+                _mm256_movemask_epi8(v) as u32,
+            )
         }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_low(low: Self::Low, dst: &mut [u8; 32]) {
+        // SAFETY: `dst` holds exactly 32 writable bytes.
+        unsafe { std::arch::x86_64::_mm256_storeu_si256(dst.as_mut_ptr().cast(), low) };
     }
 
     #[inline]
@@ -175,7 +178,7 @@ impl Classify for Neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32) {
+    unsafe fn classify(b: &[u8; 32]) -> (Self::Low, u32, u32, u32) {
         use std::arch::aarch64::*;
 
         #[inline]
@@ -194,19 +197,32 @@ impl Classify for Neon {
         }
 
         let mut low = [vdupq_n_u8(0); 2];
-        let (mut alnum, mut upper) = (0, 0);
+        let (mut alnum, mut upper, mut non_ascii) = (0, 0, 0);
         for (half, out) in low.iter_mut().enumerate() {
             // SAFETY: `16 * half + 16 <= 32`, the length of `b`.
             unsafe {
                 let v = vld1q_u8(b.as_ptr().add(16 * half));
+                let hi = vcgeq_u8(v, vdupq_n_u8(0x80));
                 let up = in_range(v, b'A', b'Z');
                 *out = vorrq_u8(v, vandq_u8(up, vdupq_n_u8(0x20)));
                 let al = vorrq_u8(in_range(*out, b'a', b'z'), in_range(v, b'0', b'9'));
                 alnum |= movemask(al) << (16 * half);
                 upper |= movemask(up) << (16 * half);
+                non_ascii |= movemask(hi) << (16 * half);
             }
         }
-        (low, alnum, upper)
+        (low, alnum, upper, non_ascii)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store_low(low: Self::Low, dst: &mut [u8; 32]) {
+        use std::arch::aarch64::vst1q_u8;
+        // SAFETY: `dst` holds two 16-byte halves.
+        unsafe {
+            vst1q_u8(dst.as_mut_ptr(), low[0]);
+            vst1q_u8(dst.as_mut_ptr().add(16), low[1]);
+        }
     }
 
     #[inline]
@@ -248,108 +264,229 @@ fn hash_cp(a: u32, b: u32) -> u64 {
     mix(((a as u64) << 32 | b as u64) ^ 0xa076_1d64_78bd_642f, 0x5899_65cc_7537_4cc3) | 1
 }
 
-/// Packs a word of at most 8 bytes into a comparable key.
-fn key(w: &str) -> u64 {
-    let mut b = [0; 8];
-    b[..w.len()].copy_from_slice(w.as_bytes());
-    u64::from_le_bytes(b)
-}
-
-/// Stop words and irregular forms, packed for lookup.
-struct Tables {
-    stop: Vec<u64>,
-    irregular: Vec<(u64, u64)>,
-}
-
-impl Tables {
-    fn new() -> Self {
-        let mut words = IRREGULAR.split_ascii_whitespace().map(key);
-        let irregular = std::iter::from_fn(|| Some((words.next()?, words.next()?))).collect();
-        Self { stop: STOP.split_ascii_whitespace().map(key).collect(), irregular }
+/// Packs a word of at most 8 bytes from `s[a..b]` into a little-endian `u64`.
+const fn key_bytes(s: &[u8], mut a: usize, b: usize) -> u64 {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    while a < b {
+        out |= (s[a] as u64) << shift;
+        shift += 8;
+        a += 1;
     }
+    out
+}
 
-    /// Replaces an irregular form in place and returns the new length.
-    fn irregular(&self, w: &mut Word, n: usize) -> Option<usize> {
-        if n > 8 {
+const STOP_CAP: usize = 512;
+const STOP_MASK: usize = STOP_CAP - 1;
+const IRR_CAP: usize = 256;
+const IRR_MASK: usize = IRR_CAP - 1;
+
+/// Compile-time open-addressed set of packed stop words.
+const STOP_TABLE: [u64; STOP_CAP] = {
+    let bytes = STOP.as_bytes();
+    let mut t = [0u64; STOP_CAP];
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != b' ' {
+            i += 1;
+        }
+        if i > start {
+            let k = key_bytes(bytes, start, i);
+            let mut slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) as usize;
+            while t[slot] != 0 {
+                slot = (slot + 1) & STOP_MASK;
+            }
+            t[slot] = k;
+        }
+    }
+    t
+};
+
+/// Compile-time open-addressed map of `(inflected, stem, stem_len)`.
+const IRR_TABLE: [(u64, u64, u8); IRR_CAP] = {
+    let bytes = IRREGULAR.as_bytes();
+    let mut t = [(0u64, 0u64, 0u8); IRR_CAP];
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        let s1 = i;
+        while i < bytes.len() && bytes[i] != b' ' {
+            i += 1;
+        }
+        let e1 = i;
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        let s2 = i;
+        while i < bytes.len() && bytes[i] != b' ' {
+            i += 1;
+        }
+        let e2 = i;
+        if e1 > s1 && e2 > s2 {
+            let k = key_bytes(bytes, s1, e1);
+            let v = key_bytes(bytes, s2, e2);
+            let mut slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+            while t[slot].0 != 0 {
+                slot = (slot + 1) & IRR_MASK;
+            }
+            t[slot] = (k, v, (e2 - s2) as u8);
+        }
+    }
+    t
+};
+
+#[inline(always)]
+fn is_stop(k: u64) -> bool {
+    let mut slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) as usize;
+    loop {
+        let entry = STOP_TABLE[slot];
+        if entry == k {
+            return true;
+        }
+        if entry == 0 {
+            return false;
+        }
+        slot = (slot + 1) & STOP_MASK;
+    }
+}
+
+/// Replaces an irregular form in place and returns the new length.
+#[inline(always)]
+fn lookup_irregular(w: &mut Word, n: usize) -> Option<usize> {
+    if n > 8 {
+        return None;
+    }
+    let head = w.first_chunk_mut::<8>()?;
+    let k = u64::from_le_bytes(*head);
+    let mut slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+    loop {
+        let (ek, ev, elen) = IRR_TABLE[slot];
+        if ek == k {
+            *head = ev.to_le_bytes();
+            return Some(elen as usize);
+        }
+        if ek == 0 {
             return None;
         }
-        let head = w.first_chunk_mut::<8>()?;
-        let k = u64::from_le_bytes(*head);
-        let &(_, val) = self.irregular.iter().find(|x| x.0 == k)?;
-        *head = val.to_le_bytes();
-        Some(head.iter().take_while(|&&c| c != 0).count())
+        slot = (slot + 1) & IRR_MASK;
     }
+}
 
-    /// Stems the word in place and returns its new length.
-    fn stem(&self, w: &mut Word, mut n: usize) -> usize {
-        if let Some(k) = self.irregular(w, n) {
-            return k;
+/// Suffix rules partitioned by final byte, preserving `SUFFIX` priority order.
+#[inline(always)]
+fn match_suffix(w: &[u8]) -> Option<(&'static [u8], &'static [u8], bool)> {
+    let n = w.len();
+    if n < 5 {
+        return None;
+    }
+    let rules: &[(&[u8], &[u8], usize, bool)] = match w[n - 1] {
+        b'l' => &[(b"ational", b"ate", 9, false), (b"tional", b"tion", 8, false), (b"ical", b"", 6, false), (b"al", b"", 5, false)],
+        b'n' => &[(b"ization", b"ize", 9, false), (b"ation", b"", 7, false), (b"ition", b"", 7, false), (b"tion", b"", 6, false), (b"sion", b"", 6, false)],
+        b's' => &[(b"fulness", b"ful", 9, false), (b"iveness", b"ive", 9, false), (b"ousness", b"ous", 9, false), (b"ness", b"", 6, false), (b"ious", b"", 6, false), (b"ous", b"", 5, false)],
+        b't' => &[(b"ologist", b"olog", 9, false), (b"ement", b"", 7, false), (b"ment", b"", 6, false), (b"ist", b"", 5, false)],
+        b'y' => &[(b"ology", b"olog", 7, false), (b"graphy", b"graph", 8, false), (b"ically", b"ic", 8, false), (b"ity", b"", 5, false), (b"ly", b"", 5, false)],
+        b'r' => &[(b"grapher", b"graph", 9, false), (b"er", b"", 5, true), (b"or", b"", 5, false)],
+        b'd' => &[(b"hood", b"", 7, false)],
+        b'p' => &[(b"ship", b"", 7, false)],
+        b'e' => &[(b"able", b"", 6, false), (b"ible", b"", 6, false), (b"ance", b"", 6, false), (b"ence", b"", 6, false), (b"ive", b"", 5, false)],
+        b'm' => &[(b"ism", b"", 5, false)],
+        b'c' => &[(b"ic", b"", 5, false)],
+        _ => return None,
+    };
+    for &(suf, rep, min_len, undouble) in rules {
+        if n >= min_len && w.ends_with(suf) {
+            return Some((suf, rep, undouble));
         }
-        let full = n;
-        let vowel = |c: u8| matches!(c, b'a' | b'e' | b'i' | b'o' | b'u');
-        // uses/use, ages/age and dies/die: two letters are too few to drop the `e`.
-        if n == 4 && w[..n].ends_with(b"es") && w[1] != b'o' {
+    }
+    None
+}
+
+/// Stems the word in place and returns its new length.
+fn stem_word(w: &mut Word, mut n: usize) -> usize {
+    if let Some(k) = lookup_irregular(w, n) {
+        return k;
+    }
+    let full = n;
+    let vowel = |c: u8| matches!(c, b'a' | b'e' | b'i' | b'o' | b'u');
+    // uses/use, ages/age and dies/die: two letters are too few to drop the `e`.
+    if n >= 4 && w[n - 1] == b's' {
+        if n == 4 && w[2] == b'e' && w[1] != b'o' {
             n -= 1;
-        } else if n >= 5 && w[..n].ends_with(b"ies") || n >= 4 && w[..n].ends_with(b"es") {
+        } else if (n >= 5 && w[n - 3] == b'i' && w[n - 2] == b'e') || w[n - 2] == b'e' {
             n -= 2;
-        } else if n >= 4 && w[n - 1] == b's' && !matches!(w[n - 2], b's' | b'u' | b'i') {
+        } else if !matches!(w[n - 2], b's' | b'u' | b'i') {
             n -= 1;
         }
         w[n..full].fill(0);
-        if let Some(k) = self.irregular(w, n) {
+        if let Some(k) = lookup_irregular(w, n) {
             return k;
         }
-
-        let mut dbl = false;
-        if n >= 5 && w[..n].ends_with(b"ied") {
-            n -= 2;
-        } else if n == 4 && w[..n].ends_with(b"ed") && (vowel(w[0]) || w[1] == b'i') {
-            // used, aged, died.
-            n -= 1;
-        } else if n == 5 && w[..n].ends_with(b"ing") && vowel(w[0]) && !vowel(w[1]) {
-            // using, aging.
-            w[2] = b'e';
-            n = 3;
-        } else if n == 5 && w[..n].ends_with(b"ing") && w[1] == b'y' {
-            // dying, lying, tying.
-            (w[1], w[2]) = (b'i', b'e');
-            n = 3;
-        } else if n >= 5 && w[..n].ends_with(b"ing") {
-            (n, dbl) = (n - 3, true);
-        } else if n >= 4 && w[..n].ends_with(b"ed") {
-            (n, dbl) = (n - 2, true);
-        }
-
-        let found = SUFFIX.iter().find(|x| n >= x.2 && w[..n].ends_with(x.0.as_bytes()));
-        if let Some(&(suf, rep, _, undouble)) = found {
-            let at = n - suf.len();
-            w[at..at + rep.len()].copy_from_slice(rep.as_bytes());
-            n = at + rep.len();
-            dbl |= undouble;
-        }
-        if dbl && n >= 4 && w[n - 1] == w[n - 2] && b"bdfgmnprt".contains(&w[n - 1]) {
-            n -= 1;
-        }
-        if n >= 4 && w[n - 1] == b'e' && !b"eoy".contains(&w[n - 2]) {
-            n -= 1;
-        }
-        if n >= 4 && w[n - 1] == b'y' {
-            w[n - 1] = b'i';
-        }
-        w[n..full].fill(0);
-        n
     }
 
-    /// Returns the stem's hash, or 0 for a stop word.
-    #[inline(never)]
-    fn resolve(&self, w: &Word, len: usize) -> u64 {
-        if len <= 8 && w.first_chunk().is_some_and(|&h| self.stop.contains(&u64::from_le_bytes(h))) {
-            return 0;
+    let mut dbl = false;
+    if n >= 4 {
+        match w[n - 1] {
+            b'd' if w[n - 2] == b'e' => {
+                if n >= 5 && w[n - 3] == b'i' {
+                    n -= 2;
+                } else if n == 4 && (vowel(w[0]) || w[1] == b'i') {
+                    // used, aged, died.
+                    n -= 1;
+                } else {
+                    (n, dbl) = (n - 2, true);
+                }
+            }
+            b'g' if n >= 5 && w[n - 2] == b'n' && w[n - 3] == b'i' => {
+                if n == 5 && vowel(w[0]) && !vowel(w[1]) {
+                    // using, aging.
+                    w[2] = b'e';
+                    n = 3;
+                } else if n == 5 && w[1] == b'y' {
+                    // dying, lying, tying.
+                    (w[1], w[2]) = (b'i', b'e');
+                    n = 3;
+                } else {
+                    (n, dbl) = (n - 3, true);
+                }
+            }
+            _ => {}
         }
-        let mut b = *w;
-        let n = self.stem(&mut b, len);
-        hash_word(&b, n)
     }
+
+    if let Some((suf, rep, undouble)) = match_suffix(&w[..n]) {
+        let at = n - suf.len();
+        w[at..at + rep.len()].copy_from_slice(rep);
+        n = at + rep.len();
+        dbl |= undouble;
+    }
+    if dbl && n >= 4 && w[n - 1] == w[n - 2] && matches!(w[n - 1], b'b' | b'd' | b'f' | b'g' | b'm' | b'n' | b'p' | b'r' | b't') {
+        n -= 1;
+    }
+    if n >= 4 && w[n - 1] == b'e' && !matches!(w[n - 2], b'e' | b'o' | b'y') {
+        n -= 1;
+    }
+    if n >= 4 && w[n - 1] == b'y' {
+        w[n - 1] = b'i';
+    }
+    w[n..full].fill(0);
+    n
+}
+
+/// Returns the stem's hash, or 0 for a stop word.
+#[inline(never)]
+fn resolve_word(w: &Word, len: usize) -> u64 {
+    if len <= 8 && w.first_chunk::<8>().is_some_and(|&h| is_stop(u64::from_le_bytes(h))) {
+        return 0;
+    }
+    let mut b = *w;
+    let n = stem_word(&mut b, len);
+    hash_word(&b, n)
 }
 
 /// Whether the mark at `j` sits inside one word: e-mail, don't, O'Brien, 1,000.
@@ -500,7 +637,6 @@ type Memo = [(u64, u64); 1 << MEMO_BITS];
 
 /// Lexer with a private stem cache; create one per thread.
 pub struct Lexer {
-    tables: Tables,
     /// Direct-mapped `(word hash, stem hash)` pairs.
     memo: Box<Memo>,
     isa: Isa,
@@ -518,13 +654,14 @@ impl Lexer {
         let memo = vec![(0, 0); 1 << MEMO_BITS].into_boxed_slice();
         // The length is exact, so the conversion cannot fail.
         let memo = memo.try_into().unwrap_or_else(|_| unreachable!());
-        Self { tables: Tables::new(), memo, isa: Isa::detect(), buf: Vec::new() }
+        Self { memo, isa: Isa::detect(), buf: Vec::new() }
     }
 
     /// Returns the terms of `text` in order; text past 4 GiB is ignored.
     pub fn terms(&mut self, text: &[u8]) -> &[Term] {
         let text = &text[..text.len().min(u32::MAX as usize)];
         self.buf.clear();
+        self.buf.reserve(text.len() / 4 + 16);
         match self.isa {
             // SAFETY: the scalar classifier needs no CPU feature.
             Isa::Scalar => unsafe { self.lex::<Scalar>(text) },
@@ -557,7 +694,7 @@ impl Lexer {
         unsafe { self.lex::<Neon>(text) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, hash: u64, pos: usize, end: usize) {
         self.buf.push(Term { hash, pos: pos as u32, end: end as u32 });
     }
@@ -568,13 +705,54 @@ impl Lexer {
         let key = hash_word(w, len);
         let slot = &mut self.memo[(key >> (64 - MEMO_BITS)) as usize];
         if slot.0 != key {
-            *slot = (key, self.tables.resolve(w, len));
+            *slot = (key, resolve_word(w, len));
         }
         let val = slot.1;
-        self.buf.reserve(1);
+        if self.buf.len() == self.buf.capacity() {
+            self.buf.reserve(16);
+        }
         let n = self.buf.len();
         // Stored unconditionally: whether a word is a stop word is hard to predict.
-        // SAFETY: the reservation makes slot `n` writable; it is kept only once initialised.
+        // SAFETY: `n < capacity`, so slot `n` is writable; kept only when `val != 0`.
+        unsafe {
+            self.buf.as_mut_ptr().add(n).write(Term { hash: val, pos: pos as u32, end: end as u32 });
+            self.buf.set_len(n + (val != 0) as usize);
+        }
+    }
+
+    /// Fast path for a lowercase ASCII slice of length `2..=31` inside a 64-byte zero-padded buffer.
+    #[inline(always)]
+    fn word_short(&mut self, low64: &[u8; 64], off: usize, len: usize, pos: usize, end: usize) {
+        // SAFETY: `off < 32` and `low64` has 64 bytes with `[32..64]` zeroed.
+        let (a0, a1, key) = unsafe {
+            let p = low64.as_ptr().add(off);
+            let m = KEEP.as_ptr().add(WORD_MAX - len);
+            let a0 = p.cast::<u64>().read_unaligned().to_le() & m.cast::<u64>().read_unaligned().to_le();
+            let a1 = p.add(8).cast::<u64>().read_unaligned().to_le() & m.add(8).cast::<u64>().read_unaligned().to_le();
+            let mut h = mix(a0 ^ 0x9e37_79b9_7f4a_7c15, a1 ^ 0xe703_7ed1_a0b4_28db ^ len as u64);
+            if len > 16 {
+                let a2 = p.add(16).cast::<u64>().read_unaligned().to_le() & m.add(16).cast::<u64>().read_unaligned().to_le();
+                let a3 = p.add(24).cast::<u64>().read_unaligned().to_le() & m.add(24).cast::<u64>().read_unaligned().to_le();
+                h = mix(h ^ a2, a3 ^ 0x8ebc_6af0_9c88_c6e3);
+            }
+            (a0, a1, h | 1)
+        };
+        let slot = &mut self.memo[(key >> (64 - MEMO_BITS)) as usize];
+        if slot.0 != key {
+            let mut w = [0u8; WORD_MAX];
+            w[0..8].copy_from_slice(&a0.to_le_bytes());
+            w[8..16].copy_from_slice(&a1.to_le_bytes());
+            if len > 16 {
+                w[16..len].copy_from_slice(&low64[off + 16..off + len]);
+            }
+            *slot = (key, resolve_word(&w, len));
+        }
+        let val = slot.1;
+        if self.buf.len() == self.buf.capacity() {
+            self.buf.reserve(16);
+        }
+        let n = self.buf.len();
+        // SAFETY: `n < capacity`, so slot `n` is writable; kept only when `val != 0`.
         unsafe {
             self.buf.as_mut_ptr().add(n).write(Term { hash: val, pos: pos as u32, end: end as u32 });
             self.buf.set_len(n + (val != 0) as usize);
@@ -706,8 +884,67 @@ impl Lexer {
     /// The CPU must support `C`.
     #[inline(always)]
     unsafe fn lex<C: Classify>(&mut self, s: &[u8]) {
-        let mut i = 0;
-        while i < s.len() {
+        let n = s.len();
+        let mut i = 0usize;
+        let mut low64 = [0u8; 64];
+        while i < n {
+            if let Some(block) = s[i..].first_chunk::<32>() {
+                // SAFETY: the caller guarantees `C`'s CPU features.
+                let (low, alnum, upper, non_ascii) = unsafe { C::classify(block) };
+                if non_ascii == 0 {
+                    if alnum == 0 {
+                        i += 32;
+                        continue;
+                    }
+                    // SAFETY: `low64[..32]` is 32 writable bytes; `[32..64]` stays zero.
+                    unsafe { C::store_low(low, (&mut low64[..32]).try_into().unwrap()) };
+                    let non_alnum = (!alnum as u64) | (1u64 << 32);
+                    let mut mask = alnum;
+                    let mut boundary = false;
+                    while mask != 0 {
+                        let off = mask.trailing_zeros() as usize;
+                        let wlen = (non_alnum >> off).trailing_zeros() as usize;
+                        if off + wlen == 32 {
+                            // Word reaches block end; re-enter at its start to capture continuation.
+                            i += off;
+                            // SAFETY: the caller guarantees `C`'s CPU features.
+                            i = unsafe { self.ascii_word::<C>(s, i) };
+                            boundary = true;
+                            break;
+                        }
+                        let start = i + off;
+                        let end = start + wlen;
+                        let next = s[end];
+                        if matches!(next, b'-' | b'\'' | b',') && joins(s, end) && !(start > 0 && joins(s, start - 1)) {
+                            self.compound(s, start);
+                        }
+                        if wlen == 1 {
+                            let c = s[start];
+                            let prev = if start > 0 { s[start - 1] } else { b' ' };
+                            let alone = prev <= b' ' && next <= b' ';
+                            let letter = prev != b'\''
+                                && next != b'\''
+                                && (alone || c.is_ascii_uppercase())
+                                && !matches!(c | 0x20, b'a' | b'i');
+                            if c.is_ascii_digit() || letter {
+                                self.lower_word(s, start, end);
+                            }
+                        } else {
+                            let word_bits = ((1u32 << wlen) - 1) << off;
+                            let ups = upper & word_bits;
+                            if ups & !(1u32 << off) != 0 && ups != word_bits {
+                                self.camel(s, start, end);
+                            }
+                            self.word_short(&low64, off, wlen, start, end);
+                        }
+                        mask &= !(((1u32 << wlen) - 1) << off);
+                    }
+                    if !boundary {
+                        i += 32;
+                    }
+                    continue;
+                }
+            }
             if s[i] >= 0x80 {
                 let (c, cl) = decode_wide(s, i);
                 i = match kind(c) {
@@ -740,7 +977,7 @@ impl Lexer {
             }
         };
         // SAFETY: the caller guarantees `C`'s CPU features.
-        let (low, alnum, upper) = unsafe { C::classify(block) };
+        let (low, alnum, upper, _) = unsafe { C::classify(block) };
         let len = alnum.trailing_ones() as usize;
         let mut j = i + len;
         if len == 32 {
@@ -783,19 +1020,47 @@ impl Lexer {
 /// Filter over the o200k_base vocabulary; see bench/vocab.py.
 static VOCAB: &[u8; 1 << 19] = include_bytes!("o200k.bin");
 
-/// Looks a hash up in the cuckoo filter; about 1 in 10,000 false hits.
-fn known(h: u64) -> bool {
-    const ONES: u64 = 0x0001_0001_0001_0001;
+#[inline(always)]
+fn vocab_hash(h: u64) -> u64 {
     let mut h = (h ^ h >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93);
     h ^= h >> 29;
+    h
+}
+
+#[inline(always)]
+fn prefetch_vocab(vh: u64) {
+    let b1 = (vh >> 48) as usize;
+    // SAFETY: `b1 < 65536` and `VOCAB` has `65536 * 8` bytes.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(VOCAB.as_ptr().add(b1 * 8).cast(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr = VOCAB.as_ptr().add(b1 * 8);
+        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = b1;
+}
+
+/// Looks a pre-mixed hash up in the cuckoo filter; about 1 in 10,000 false hits.
+#[inline(always)]
+fn known_mixed(h: u64) -> bool {
+    const ONES: u64 = 0x0001_0001_0001_0001;
     let tag = (h & 0xffff).max(1) * ONES;
     let buckets = VOCAB.as_chunks::<8>().0;
-    let hit = |at: u64| {
-        let x = u64::from_le_bytes(buckets[at as usize]) ^ tag;
-        // A matching tag leaves a zero 16-bit lane.
-        x.wrapping_sub(ONES) & !x
-    };
-    (hit(h >> 48) | hit(h >> 32 & 0xffff)) >> 15 & ONES != 0
+    let x1 = u64::from_le_bytes(buckets[(h >> 48) as usize]) ^ tag;
+    if ((x1.wrapping_sub(ONES) & !x1) >> 15) & ONES != 0 {
+        return true;
+    }
+    let x2 = u64::from_le_bytes(buckets[((h >> 32) & 0xffff) as usize]) ^ tag;
+    ((x2.wrapping_sub(ONES) & !x2) >> 15) & ONES != 0
+}
+
+#[inline(always)]
+fn known(h: u64) -> bool {
+    known_mixed(vocab_hash(h))
 }
 
 /// Counts tokens of the longest prefix within `limit`, close to but not exactly o200k_base.
@@ -805,8 +1070,65 @@ fn known(h: u64) -> bool {
 pub fn fit_tokens(text: &[u8], limit: u32) -> (usize, u32) {
     let n = text.len();
     let (mut i, mut used) = (0, 0);
+    let mut hashes = [0u64; TOKEN_MAX];
     // Longest match against the vocabulary tracks real BPE closely.
     while i < n {
+        if text[i] < 0x80 {
+            let end = i + (n - i).min(TOKEN_MAX);
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut k = 0usize;
+            let mut j = i;
+            let mut hit_non_ascii = false;
+            while j < end {
+                let b = text[j];
+                if b >= 0x80 {
+                    hit_non_ascii = true;
+                    break;
+                }
+                h = (h ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                hashes[k] = h;
+                k += 1;
+                j += 1;
+                if j < n && text[j] == b' ' && b != b' ' {
+                    break;
+                }
+            }
+            if !hit_non_ascii {
+                // Pure ASCII run: probing longest-first with prefetch overlaps L2/L3 misses.
+                let mut best = i + 1;
+                if k > 1 {
+                    let mut m = k - 1;
+                    let mut cur = vocab_hash(hashes[m]);
+                    let mut next = if m > 1 { vocab_hash(hashes[m - 1]) } else { 0 };
+                    if m > 1 {
+                        prefetch_vocab(next);
+                    }
+                    loop {
+                        if m > 2 {
+                            prefetch_vocab(vocab_hash(hashes[m - 2]));
+                        }
+                        if known_mixed(cur) {
+                            best = i + m + 1;
+                            break;
+                        }
+                        if m <= 1 {
+                            break;
+                        }
+                        m -= 1;
+                        cur = next;
+                        if m > 1 {
+                            next = vocab_hash(hashes[m - 1]);
+                        }
+                    }
+                }
+                if 1 > limit - used {
+                    break;
+                }
+                used += 1;
+                i = best;
+                continue;
+            }
+        }
         let end = i + (n - i).min(TOKEN_MAX);
         let (mut best, mut misses, mut j) = (i, 0, i);
         let mut h = 0xcbf2_9ce4_8422_2325u64;

@@ -93,10 +93,29 @@ pub struct Aligned {
 }
 
 impl Aligned {
+    #[cfg(windows)]
+    pub(crate) fn from_len_and_init(len: usize, f: impl FnOnce(&mut [std::mem::MaybeUninit<u8>]) -> Result<()>) -> Result<Self> {
+        let word_len = len.div_ceil(8);
+        let mut words: Vec<u64> = Vec::with_capacity(word_len);
+        // SAFETY: `words` owns `word_len * 8 >= len` writable bytes; tail bytes are zeroed below.
+        unsafe {
+            let base = words.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>();
+            f(std::slice::from_raw_parts_mut(base, len))?;
+            let tail = word_len * 8 - len;
+            if tail > 0 {
+                std::ptr::write_bytes(base.add(len).cast::<u8>(), 0, tail);
+            }
+            words.set_len(word_len);
+        }
+        Ok(Self { words, len })
+    }
+
+    #[cfg(all(unix, not(target_pointer_width = "64")))]
     fn zeroed(len: usize) -> Self {
         Self { words: vec![0; len.div_ceil(8)], len }
     }
 
+    #[cfg(all(unix, not(target_pointer_width = "64")))]
     fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `words` owns at least `len` initialised bytes, borrowed mutably here.
         unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast(), self.len) }
@@ -106,9 +125,19 @@ impl Aligned {
 impl<T: AsRef<[u8]>> From<T> for Aligned {
     fn from(b: T) -> Self {
         let b = b.as_ref();
-        let mut a = Self::zeroed(b.len());
-        a.as_mut_slice().copy_from_slice(b);
-        a
+        let word_len = b.len().div_ceil(8);
+        let mut words: Vec<u64> = Vec::with_capacity(word_len);
+        // SAFETY: `words` has `word_len * 8 >= b.len()` bytes; every byte is written before `set_len`.
+        unsafe {
+            let dst = words.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(b.as_ptr(), dst, b.len());
+            let tail = word_len * 8 - b.len();
+            if tail > 0 {
+                std::ptr::write_bytes(dst.add(b.len()), 0, tail);
+            }
+            words.set_len(word_len);
+        }
+        Self { words, len: b.len() }
     }
 }
 
@@ -132,56 +161,261 @@ impl std::ops::Deref for Bytes {
 
 /// Computes CRC-32C, in hardware where the CPU supports it.
 pub fn crc32c(b: &[u8]) -> u32 {
+    crc32c_update(0, b)
+}
+
+/// Extends a running CRC-32C checksum with `b`, avoiding buffer copies across non-contiguous slices.
+pub fn crc32c_update(crc: u32, b: &[u8]) -> u32 {
+    let init = !crc;
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("sse4.2") {
-        // SAFETY: SSE4.2 was just detected.
-        return unsafe { crc32c_sse42(b) };
+    {
+        if b.len() >= 3 * CRC_SHORT
+            && std::arch::is_x86_feature_detected!("sse4.2")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+        {
+            // SAFETY: SSE4.2 and PCLMULQDQ were just detected.
+            return unsafe { crc32c_sse42_pclmul(init as u64, b) };
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 was just detected.
+            return unsafe { crc32c_sse42_step(init as u64, b) };
+        }
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("crc") {
-        // SAFETY: the CRC extension was just detected.
-        return unsafe { crc32c_arm(b) };
+    {
+        if b.len() >= 3 * CRC_SHORT
+            && std::arch::is_aarch64_feature_detected!("crc")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+        {
+            // SAFETY: ARM CRC and PMULL were just detected.
+            return unsafe { crc32c_arm_pmull(init, b) };
+        }
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: the CRC extension was just detected.
+            return unsafe { crc32c_arm_step(init, b) };
+        }
     }
-    crc32c_scalar(b)
+    crc32c_scalar_step(init, b)
+}
+
+const CRC_POLY: u32 = 0x82f6_3b78;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const CRC_LONG: usize = 1024;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const CRC_SHORT: usize = 128;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const fn crc_mul_mod(mut a: u32, mut b: u32) -> u32 {
+    let mut out = 0u32;
+    let mut i = 0;
+    while i < 32 {
+        if b & 0x8000_0000 != 0 {
+            out ^= a;
+        }
+        a = (a >> 1) ^ (CRC_POLY & (a & 1).wrapping_neg());
+        b <<= 1;
+        i += 1;
+    }
+    out
+}
+
+/// Reflected GF(2) constant `x^(8*bytes - 33) mod P` for CLMUL + `crc32q` folding.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const fn crc_shift_key(bytes: usize) -> u64 {
+    let mut exp = 8 * bytes - 33;
+    let mut base = 0x4000_0000u32;
+    let mut acc = 0x8000_0000u32;
+    while exp > 0 {
+        if exp & 1 != 0 {
+            acc = crc_mul_mod(acc, base);
+        }
+        base = crc_mul_mod(base, base);
+        exp >>= 1;
+    }
+    acc as u64
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse42(b: &[u8]) -> u32 {
+unsafe fn crc32c_sse42_step(mut c: u64, b: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
     let (words, rest) = b.as_chunks::<8>();
-    let c = words.iter().fold(!0u64, |c, w| _mm_crc32_u64(c, u64::from_le_bytes(*w)));
+    for &w in words {
+        c = _mm_crc32_u64(c, u64::from_le_bytes(w));
+    }
     !rest.iter().fold(c as u32, |c, &x| _mm_crc32_u8(c, x))
+}
+
+/// Three-way interleaved hardware CRC-32C to saturate 3-cycle `crc32` latency.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2,pclmulqdq")]
+unsafe fn crc32c_sse42_pclmul(mut c: u64, mut b: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "sse4.2,pclmulqdq")]
+    unsafe fn fold3(c0: u64, c1: u64, c2: u64, k_2b: u64, k_b: u64) -> u64 {
+        let p0 = _mm_cvtsi128_si64(_mm_clmulepi64_si128(_mm_cvtsi64_si128(c0 as i64), _mm_cvtsi64_si128(k_2b as i64), 0)) as u64;
+        let p1 = _mm_cvtsi128_si64(_mm_clmulepi64_si128(_mm_cvtsi64_si128(c1 as i64), _mm_cvtsi64_si128(k_b as i64), 0)) as u64;
+        _mm_crc32_u64(0, p0 ^ p1) ^ c2
+    }
+
+    const K_LONG_2: u64 = crc_shift_key(2 * CRC_LONG);
+    const K_LONG_1: u64 = crc_shift_key(CRC_LONG);
+    const K_SHORT_2: u64 = crc_shift_key(2 * CRC_SHORT);
+    const K_SHORT_1: u64 = crc_shift_key(CRC_SHORT);
+
+    while b.len() >= 3 * CRC_LONG {
+        let (mut c0, mut c1, mut c2) = (c, 0u64, 0u64);
+        let p = b.as_ptr();
+        let mut off = 0usize;
+        while off < CRC_LONG {
+            // SAFETY: `b.len() >= 3 * CRC_LONG` and `off + 8 <= CRC_LONG`.
+            unsafe {
+                c0 = _mm_crc32_u64(c0, p.add(off).cast::<u64>().read_unaligned().to_le());
+                c1 = _mm_crc32_u64(c1, p.add(CRC_LONG + off).cast::<u64>().read_unaligned().to_le());
+                c2 = _mm_crc32_u64(c2, p.add(2 * CRC_LONG + off).cast::<u64>().read_unaligned().to_le());
+            }
+            off += 8;
+        }
+        // SAFETY: SSE4.2 and PCLMULQDQ are active.
+        c = unsafe { fold3(c0, c1, c2, K_LONG_2, K_LONG_1) };
+        b = &b[3 * CRC_LONG..];
+    }
+    while b.len() >= 3 * CRC_SHORT {
+        let (mut c0, mut c1, mut c2) = (c, 0u64, 0u64);
+        let p = b.as_ptr();
+        let mut off = 0usize;
+        while off < CRC_SHORT {
+            // SAFETY: `b.len() >= 3 * CRC_SHORT` and `off + 8 <= CRC_SHORT`.
+            unsafe {
+                c0 = _mm_crc32_u64(c0, p.add(off).cast::<u64>().read_unaligned().to_le());
+                c1 = _mm_crc32_u64(c1, p.add(CRC_SHORT + off).cast::<u64>().read_unaligned().to_le());
+                c2 = _mm_crc32_u64(c2, p.add(2 * CRC_SHORT + off).cast::<u64>().read_unaligned().to_le());
+            }
+            off += 8;
+        }
+        // SAFETY: SSE4.2 and PCLMULQDQ are active.
+        c = unsafe { fold3(c0, c1, c2, K_SHORT_2, K_SHORT_1) };
+        b = &b[3 * CRC_SHORT..];
+    }
+    // SAFETY: SSE4.2 is active.
+    unsafe { crc32c_sse42_step(c, b) }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
-unsafe fn crc32c_arm(b: &[u8]) -> u32 {
+unsafe fn crc32c_arm_step(mut c: u32, b: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd};
     let (words, rest) = b.as_chunks::<8>();
-    let c = words.iter().fold(!0u32, |c, w| __crc32cd(c, u64::from_le_bytes(*w)));
+    for &w in words {
+        c = __crc32cd(c, u64::from_le_bytes(w));
+    }
     !rest.iter().fold(c, |c, &x| __crc32cb(c, x))
 }
 
-/// Byte-at-a-time table for the reflected Castagnoli polynomial.
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0; 256];
+/// Three-way interleaved ARMv8 CRC-32C folded with PMULL.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc,aes")]
+unsafe fn crc32c_arm_pmull(mut c: u32, mut b: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cd, vmull_p64};
+
+    #[inline]
+    #[target_feature(enable = "crc,aes")]
+    unsafe fn fold3(c0: u32, c1: u32, c2: u32, k_2b: u64, k_b: u64) -> u32 {
+        let p0 = vmull_p64(c0 as u64, k_2b) as u64;
+        let p1 = vmull_p64(c1 as u64, k_b) as u64;
+        __crc32cd(0, p0 ^ p1) ^ c2
+    }
+
+    const K_LONG_2: u64 = crc_shift_key(2 * CRC_LONG);
+    const K_LONG_1: u64 = crc_shift_key(CRC_LONG);
+    const K_SHORT_2: u64 = crc_shift_key(2 * CRC_SHORT);
+    const K_SHORT_1: u64 = crc_shift_key(CRC_SHORT);
+
+    while b.len() >= 3 * CRC_LONG {
+        let (mut c0, mut c1, mut c2) = (c, 0u32, 0u32);
+        let p = b.as_ptr();
+        let mut off = 0usize;
+        while off < CRC_LONG {
+            // SAFETY: `b.len() >= 3 * CRC_LONG` and `off + 8 <= CRC_LONG`.
+            unsafe {
+                c0 = __crc32cd(c0, p.add(off).cast::<u64>().read_unaligned().to_le());
+                c1 = __crc32cd(c1, p.add(CRC_LONG + off).cast::<u64>().read_unaligned().to_le());
+                c2 = __crc32cd(c2, p.add(2 * CRC_LONG + off).cast::<u64>().read_unaligned().to_le());
+            }
+            off += 8;
+        }
+        // SAFETY: ARM CRC and PMULL are active.
+        c = unsafe { fold3(c0, c1, c2, K_LONG_2, K_LONG_1) };
+        b = &b[3 * CRC_LONG..];
+    }
+    while b.len() >= 3 * CRC_SHORT {
+        let (mut c0, mut c1, mut c2) = (c, 0u32, 0u32);
+        let p = b.as_ptr();
+        let mut off = 0usize;
+        while off < CRC_SHORT {
+            // SAFETY: `b.len() >= 3 * CRC_SHORT` and `off + 8 <= CRC_SHORT`.
+            unsafe {
+                c0 = __crc32cd(c0, p.add(off).cast::<u64>().read_unaligned().to_le());
+                c1 = __crc32cd(c1, p.add(CRC_SHORT + off).cast::<u64>().read_unaligned().to_le());
+                c2 = __crc32cd(c2, p.add(2 * CRC_SHORT + off).cast::<u64>().read_unaligned().to_le());
+            }
+            off += 8;
+        }
+        // SAFETY: ARM CRC and PMULL are active.
+        c = unsafe { fold3(c0, c1, c2, K_SHORT_2, K_SHORT_1) };
+        b = &b[3 * CRC_SHORT..];
+    }
+    // SAFETY: ARM CRC is active.
+    unsafe { crc32c_arm_step(c, b) }
+}
+
+/// Slice-by-4 table for the reflected Castagnoli polynomial.
+const CRC_TABLE: [[u32; 256]; 4] = {
+    let mut table = [[0u32; 256]; 4];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
         let mut bit = 0;
         while bit < 8 {
-            c = (c >> 1) ^ (0x82f6_3b78 & (c & 1).wrapping_neg());
+            c = (c >> 1) ^ (CRC_POLY & (c & 1).wrapping_neg());
             bit += 1;
         }
-        table[i] = c;
+        table[0][i] = c;
         i += 1;
+    }
+    let mut t = 1;
+    while t < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = table[t - 1][i];
+            table[t][i] = table[0][(prev & 0xff) as usize] ^ (prev >> 8);
+            i += 1;
+        }
+        t += 1;
     }
     table
 };
 
+fn crc32c_scalar_step(mut c: u32, b: &[u8]) -> u32 {
+    let (chunks, rest) = b.as_chunks::<4>();
+    for &w in chunks {
+        let x = c ^ u32::from_le_bytes(w);
+        c = CRC_TABLE[3][(x & 0xff) as usize]
+            ^ CRC_TABLE[2][((x >> 8) & 0xff) as usize]
+            ^ CRC_TABLE[1][((x >> 16) & 0xff) as usize]
+            ^ CRC_TABLE[0][(x >> 24) as usize];
+    }
+    for &x in rest {
+        c = CRC_TABLE[0][((c ^ x as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+#[cfg(test)]
 fn crc32c_scalar(b: &[u8]) -> u32 {
-    !b.iter().fold(!0, |c, &x| CRC_TABLE[((c ^ x as u32) & 0xff) as usize] ^ (c >> 8))
+    crc32c_scalar_step(!0u32, b)
 }
 
 #[cfg(test)]

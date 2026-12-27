@@ -44,7 +44,7 @@ bab inspect project.bab
 bab query-pack project.bab "CacheServer" --reason --multihop --dedup --show-pack
 bab hook ingest memory.bab "本番の鍵は毎週金曜に更新する" --session ops
 bab hook prefetch memory.bab "鍵の更新日は？" --session work --json
-bab serve memory.bab --mount code:project=project.bab --mem-repo ./memories
+bab serve memory.bab --mount code:project=project.bab
 ```
 
 - `run` は単一ファイルの検索、`export` は文章や TSV・bfacts のコンパイル、`sync` はディレクトリからの再構築に使います。TSV の標準列はパック名、タイトル、開始位置、終了位置、本文です。取り込み時に使用するのはパック名、タイトル、本文です。
@@ -55,17 +55,26 @@ bab serve memory.bab --mount code:project=project.bab --mem-repo ./memories
 
 ## MCP
 
-stdio の JSON-RPC 2.0 で 21 ツールを提供します。各名前の先頭に `babelea_` を付けます。
+stdio の JSON-RPC 2.0 で 20 ツールを提供します。各名前の先頭に `babelea_` を付けます。
 
 | 用途 | ツール |
 |---|---|
 | 検索と推論 | `query`、`reason`、`repack`、`stigmergy`、`web_search` |
 | 保存と管理 | `upsert`、`tombstone`、`compact`、`stats` |
 | 会話とセッション | `memory_append`、`memory_pack`、`hybrid_pack`、`session_turn`、`preconscious` |
-| Markdown メモリ | `neveremem_ingest`、`neveremem_inject`、`neveremem_decay`（`--mem-repo DIR` で有効化） |
+| 時系列と原文の検索 | `chrono_pack`、`span_search` |
 | 証明と検査 | `issue_proof`、`verify_proof`、`sigma_capabilities`、`sigma_bench` |
 
 成功応答は `content[0].text` と `structuredContent` を含み、事実 ID は十進文字列で返します。`session_turn` の既定では初回に固定した本文を返し、次回からは差分だけを返します。差分が空でも `kv_prefix_text` には初回の本文が残ります。
+
+### 時系列と原文の検索
+
+どちらもメインストアの有効な事実と `memory_append` で記録した会話を検索します。必須の引数は `query` です。`budget_tokens` の既定値は 500、`day` と `query_day` の単位は 1970 年 1 月 1 日からの日数です。
+
+- **`babelea_chrono_pack`** は ChronoResonance で関連する発言をたどり、「昨日」や「last month」を発言日から解釈します。`美咲：先月大阪に引っ越した。` のように話者名を付けると、同じ話者の居住地などがセッション間で変わったときに、予算内で `[State Updates]` に変化を示します。`query_day` を指定すると、その日までの記録を対象にします。省略時は最新の記録日を質問内の相対日付の基準にします。`hits` には発言や事実の ID と日付が入り、`total_tokens` は ChronoResonance の推定値です。
+- **`babelea_span_search`** は SpanMDL で原文を抜き出し、質問の裏付けを `verdict` に `Grounded`（十分）、`Partial`（一部）、`Abstain`（抜粋なし）で示します。`spans` の各要素では `source`（`fact` または `turn:セッション名`）と `record_id` が出典を示します。`text` は原文の UTF-8 バイト範囲 `[byte_start, byte_end)` と一致し、`rendered` には日付が付くことがあります。`query_day` は相対日付の基準日です。検索件数と各抜粋の長さは `max_spans` と `max_span_tokens`、前後の発言と日付の補足は `neighbor_turns` と `ground_dates` で調整できます。
+
+### 保存ファイル
 
 ストア本体と `.log`、書き込みを調整する `.lock` のほか、事実のメタデータは `.bfacts`、会話ターンは `.bturns`、フックのセッションは `.kv.<hash>.json` に保存します。旧形式の `.facts.json` と `.turns.json` は読み込み、次の保存で置き換えます。`.bfacts` は `export` の TSV 入力の拡張子でもあるため、`export x.bfacts x` のように名前が重なる出力先は拒否します。バックアップ時は一緒に保管してください。MCP のセッションはプロセス内で保持します。`--wal FILE` でログの場所を変更できます（`add`、`rm`、`import`、`query`、`stats`、`inspect`、`query-pack`、`hook`、`serve`）。使用中のログは `.lock` に記録するので、`--wal` を付けない読み手も同じ内容を読みます。`--tombstone FILE` は削除済み ID の一覧を起動時に読み込み、更新時に書き出します。
 
@@ -155,4 +164,4 @@ bench/files.sh target/release/bab /path/to/babelea /path/to/rfcs work "async fn 
 
 ## ライセンス
 
-MIT。語幹化の規則と順位付けの考え方は Babelea（Copyright (c) 2026 deshihito）に、語彙は OpenAI の tiktoken（MIT）に基づきます。
+MIT。語幹化の規則と順位付けの考え方は Babelea（Copyright (c) 2026 deshihito）に、語彙は OpenAI の tiktoken（MIT）に基づきます。ChronoResonance には [chronostate-core の MIT ライセンス](src/memory/chrono/LICENSE) が適用されます。

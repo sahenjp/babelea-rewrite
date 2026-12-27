@@ -38,8 +38,8 @@ fn property(key: &str) -> Json {
         | "emit_slots"
         | "kv_delta"
         | "auto_supersede"
-        | "force_core"
-        | "pin"
+        | "neighbor_turns"
+        | "ground_dates"
         | "force_refresh"
         | "unsat_checked"
         | "check_engine_liveness"
@@ -53,8 +53,8 @@ fn property(key: &str) -> Json {
         | "top_k"
         | "day"
         | "query_day"
-        | "salience"
-        | "max_slots"
+        | "max_spans"
+        | "max_span_tokens"
         | "max_waves"
         | "max_results"
         | "ttl_secs"
@@ -121,18 +121,17 @@ pub(super) fn tools() -> Json {
             "query query_day budget_tokens memory_ratio anchors facet dedup dedup_threshold",
         ),
         tool(
-            "neveremem_ingest",
-            "Distill text into the bound Markdown repository.",
-            "text",
-            "text repo_dir today salience audience force_core pin",
+            "chrono_pack",
+            "Recall live facts and turns with date grounding and state updates through query_day.",
+            "query",
+            "query query_day budget_tokens",
         ),
         tool(
-            "neveremem_inject",
-            "Pack core, relevant and pinned memories.",
+            "span_search",
+            "Retrieve verbatim spans with UTF-8 byte offsets and a coverage verdict.",
             "query",
-            "query repo_dir today budget_tokens audience max_slots",
+            "query query_day budget_tokens max_spans max_span_tokens neighbor_turns ground_dates",
         ),
-        tool("neveremem_decay", "Age and archive expired entries.", "", "repo_dir today"),
         tool(
             "session_turn",
             "Freeze the first prefix and deliver subsequent deltas.",

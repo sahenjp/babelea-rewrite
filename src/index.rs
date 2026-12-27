@@ -279,17 +279,54 @@ impl Segment {
         (s.first as usize).min(end)..end
     }
 
-    /// Returns the document frequency and postings of a term.
-    pub fn lookup(&self, hash: u64) -> Option<(u32, Postings<'_>)> {
+    /// Hints the CPU to pull the dictionary bucket for `hash` into L1 cache.
+    #[inline(always)]
+    pub(crate) fn prefetch_dict(&self, hash: u64) {
+        let i = (hash >> (64 - self.h.dict_log2)) as usize;
+        let off = self.h.dict as usize + i * size_of::<Entry>();
+        // SAFETY: `Segment::open` verified `dict` holds `1 << dict_log2` entries inside `buf`.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(self.buf.as_ptr().add(off).cast(), std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let ptr = self.buf.as_ptr().add(off);
+            std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, preserves_flags, readonly));
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = off;
+    }
+
+    /// Hints the CPU to pull the posting block at `off` into L1 cache.
+    #[inline(always)]
+    pub(crate) fn prefetch_post(&self, off: u32) {
+        let byte_off = self.h.post as usize + off as usize * 4;
+        if byte_off >= self.buf.len() {
+            return;
+        }
+        // SAFETY: `byte_off < self.buf.len()` stays inside the segment buffer.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(self.buf.as_ptr().add(byte_off).cast(), std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let ptr = self.buf.as_ptr().add(byte_off);
+            std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, preserves_flags, readonly));
+        }
+    }
+
+    /// Returns `(df, posting_word_offset)` for `hash` without constructing a `Postings` iterator.
+    #[inline]
+    pub(crate) fn lookup_entry(&self, hash: u64) -> Option<(u32, u32)> {
         let dict: &[Entry] = self.part(self.h.dict, self.h.post).unwrap();
         let mask = dict.len() - 1;
         let mut i = (hash >> (64 - self.h.dict_log2)) as usize;
         for _ in 0..dict.len() {
             let e = dict[i];
             if e.hash == hash {
-                let post = &self.buf[self.h.post as usize..];
-                let rest = post.get(e.off as usize * 4..).unwrap_or(&[]);
-                return Some((e.df, Postings { rest, left: e.df, chunks: self.slots().div_ceil(CHUNK) }));
+                return Some((e.df, e.off));
             }
             if e.hash == 0 {
                 return None;
@@ -297,6 +334,20 @@ impl Segment {
             i = (i + 1) & mask;
         }
         None
+    }
+
+    /// Builds a `Postings` iterator from a previously looked-up `(df, off)`.
+    #[inline(always)]
+    pub(crate) fn postings_at(&self, df: u32, off: u32) -> Postings<'_> {
+        let post = &self.buf[self.h.post as usize..];
+        let rest = post.get(off as usize * 4..).unwrap_or(&[]);
+        Postings { rest, left: df, chunks: self.slots().div_ceil(CHUNK) }
+    }
+
+    /// Returns the document frequency and postings of a term.
+    pub fn lookup(&self, hash: u64) -> Option<(u32, Postings<'_>)> {
+        let (df, off) = self.lookup_entry(hash)?;
+        Some((df, self.postings_at(df, off)))
     }
 
     /// Iterates over every passage as builder input.
@@ -357,40 +408,87 @@ struct Lexed {
     docs: Vec<(u32, u64)>,
 }
 
-fn lex_part(part: &[(u32, Input)]) -> Lexed {
-    let mut lx = Lexer::new();
-    // "may" is a stop word, so May has no month term.
-    let months = text::MONTHS.map(|m| lx.hash(m));
-    let mut years: HashMap<i32, u64> = HashMap::new();
-    let mut out = Lexed::default();
-    let mut hs: Vec<u64> = Vec::new();
-    for &(slot, d) in part {
-        let (speaker, body) = if d.turn { text::split_speaker(d.text) } else { (None, d.text) };
-        let role = matches!(speaker, Some(s) if text::is_role(s));
-        let who = speaker.and_then(|s| lx.hash(s)).unwrap_or(0);
-        let terms = lx.terms(if role { body } else { d.text }.as_bytes());
-        hs.clear();
-        hs.extend(terms.iter().map(|t| t.hash));
-        if d.day != 0 {
-            let (y, m, _) = text::civil(d.day);
-            hs.extend(months[m as usize - 1]);
-            hs.push(*years.entry(y).or_insert_with(|| lx.hash(&y.to_string()).unwrap_or(1)));
+std::thread_local! {
+    static BUILD_LEXER: std::cell::RefCell<Lexer> = std::cell::RefCell::new(Lexer::new());
+}
+
+fn lex_part(part: &[(u32, u32, Input)]) -> Lexed {
+    BUILD_LEXER.with(|cell| {
+        let mut lx = cell.borrow_mut();
+        // "may" is a stop word, so May has no month term.
+        let months = text::MONTHS.map(|m| lx.hash(m));
+        const YEAR_BASE: i32 = 1970;
+        const YEAR_SPAN: usize = 160;
+        let mut fast_years = [0u64; YEAR_SPAN];
+        let mut extra_years: HashMap<i32, u64> = HashMap::new();
+        let mut out = Lexed {
+            posts: Vec::with_capacity(part.len() * 16),
+            docs: Vec::with_capacity(part.len()),
+        };
+        let mut hs: Vec<u64> = Vec::with_capacity(128);
+        for &(slot, _, d) in part {
+            let (speaker, body) = if d.turn { text::split_speaker(d.text) } else { (None, d.text) };
+            let role = matches!(speaker, Some(s) if text::is_role(s));
+            let who = speaker.and_then(|s| lx.hash(s)).unwrap_or(0);
+            let terms = lx.terms(if role { body } else { d.text }.as_bytes());
+            hs.clear();
+            hs.extend(terms.iter().map(|t| t.hash));
+            if d.day != 0 {
+                let (y, m, _) = text::civil(d.day);
+                hs.extend(months[m as usize - 1]);
+                let yh = if (YEAR_BASE..YEAR_BASE + YEAR_SPAN as i32).contains(&y) {
+                    let idx = (y - YEAR_BASE) as usize;
+                    if fast_years[idx] == 0 {
+                        let mut buf = [0u8; 4];
+                        let mut v = y as u32;
+                        for b in buf.iter_mut().rev() {
+                            *b = b'0' + (v % 10) as u8;
+                            v /= 10;
+                        }
+                        fast_years[idx] = lx.terms(&buf).first().map_or(1, |t| t.hash);
+                    }
+                    fast_years[idx]
+                } else {
+                    *extra_years.entry(y).or_insert_with(|| lx.hash(&y.to_string()).unwrap_or(1))
+                };
+                hs.push(yh);
+            }
+            out.docs.push((hs.len() as u32, who));
+            if hs.len() <= 20 {
+                // Insertion sort beats quicksort setup on short passages.
+                for i in 1..hs.len() {
+                    let v = hs[i];
+                    let mut j = i;
+                    while j > 0 && hs[j - 1] > v {
+                        hs[j] = hs[j - 1];
+                        j -= 1;
+                    }
+                    hs[j] = v;
+                }
+            } else {
+                hs.sort_unstable();
+            }
+            let mut i = 0;
+            while i < hs.len() {
+                let h = hs[i];
+                let start = i;
+                i += 1;
+                while i < hs.len() && hs[i] == h {
+                    i += 1;
+                }
+                out.posts.push((h, slot, (i - start) as u32));
+            }
         }
-        out.docs.push((hs.len() as u32, who));
-        hs.sort_unstable();
-        for run in hs.chunk_by(|a, b| a == b) {
-            out.posts.push((run[0], slot, run.len() as u32));
-        }
-    }
-    out
+        out
+    })
 }
 
 /// Splits `items` into up to `parts` runs of similar text size.
-fn split_even<'a, 'b>(items: &'a [(u32, Input<'b>)], parts: usize) -> Vec<&'a [(u32, Input<'b>)]> {
-    let total: usize = items.iter().map(|x| x.1.text.len()).sum();
+fn split_even<'a, 'b>(items: &'a [(u32, u32, Input<'b>)], parts: usize) -> Vec<&'a [(u32, u32, Input<'b>)]> {
+    let total: usize = items.iter().map(|x| x.2.text.len()).sum();
     let (mut out, mut start, mut acc) = (vec![], 0, 0);
     for (i, x) in items.iter().enumerate() {
-        acc += x.1.text.len();
+        acc += x.2.text.len();
         if acc * parts >= total * (out.len() + 1) || i + 1 == items.len() {
             out.push(&items[start..=i]);
             start = i + 1;
@@ -436,18 +534,18 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
     }
     let slots = slot as usize;
     let mut cursor: Vec<u32> = sess.iter().map(|s| s.first).collect();
-    let mut order: Vec<(u32, Input)> = Vec::with_capacity(inputs.len());
+    let mut order: Vec<(u32, u32, Input)> = Vec::with_capacity(inputs.len());
     for (&s, &d) in of.iter().zip(inputs) {
         if !d.text.is_empty() {
-            order.push((cursor[s as usize], d));
+            order.push((cursor[s as usize], s, d));
             cursor[s as usize] += 1;
         }
     }
     order.sort_unstable_by_key(|x| x.0);
 
-    let bytes: usize = order.iter().map(|x| x.1.text.len()).sum();
+    let bytes: usize = order.iter().map(|x| x.2.text.len()).sum();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let parts = split_even(&order, (bytes >> 20).clamp(1, cores.min(8)));
+    let parts = split_even(&order, (bytes >> 18).clamp(1, cores.min(16)));
     let lexed: Vec<Lexed> = if parts.len() < 2 {
         parts.iter().map(|p| lex_part(p)).collect()
     } else {
@@ -462,7 +560,7 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
     let mut speakers: Vec<u64> = vec![];
     let mut lens = vec![0u32; slots];
     let mut total_len = 0u64;
-    for ((slot, d), &(dl, who)) in order.iter().zip(lexed.iter().flat_map(|l| &l.docs)) {
+    for ((slot, sess_id, d), &(dl, who)) in order.iter().zip(lexed.iter().flat_map(|l| &l.docs)) {
         let speaker = match speakers.iter().position(|&s| s == who) {
             _ if who == 0 => 0,
             Some(i) => i as u16 + 1,
@@ -473,11 +571,10 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
             None => 0,
         };
         let s = *slot as usize;
-        let sess_id = sess.partition_point(|x| x.first <= *slot) as u32 - 1;
         docs[s] = Doc {
             text_off: arena.len() as u64,
             text_len: d.text.len() as u32,
-            sess: sess_id,
+            sess: *sess_id,
             day: d.day,
             line: d.line,
             id: d.id,
@@ -492,8 +589,9 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
     // Intern term hashes, then counting-sort postings by term.
     let n_posts: usize = lexed.iter().map(|l| l.posts.len()).sum();
     assert!(n_posts < u32::MAX as usize && slots < u32::MAX as usize, "too much text for one index");
-    let mut table: Vec<(u64, u32)> = vec![(0, 0); 1 << 12];
-    let mut terms: Vec<(u64, u32)> = vec![];
+    let init_cap = (n_posts / 4).next_power_of_two().clamp(1 << 12, 1 << 22);
+    let mut table: Vec<(u64, u32)> = vec![(0, 0); init_cap];
+    let mut terms: Vec<(u64, u32)> = Vec::with_capacity(init_cap / 2);
     let mut tids: Vec<u32> = Vec::with_capacity(n_posts);
     for &(h, _, _) in lexed.iter().flat_map(|l| &l.posts) {
         if terms.len() * 2 >= table.len() {
@@ -523,7 +621,7 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
     let mut sorted: Vec<(u32, u8)> = vec![(0, 0); n_posts];
     for (&t, &(_, slot, tf)) in tids.iter().zip(lexed.iter().flat_map(|l| &l.posts)) {
         let tf = tf as f32;
-        let imp = (tf / (tf + norm[slot as usize]) * 255.0).round().max(1.0) as u8;
+        let imp = ((tf / (tf + norm[slot as usize]) * 255.0 + 0.5) as u8).max(1);
         let p = &mut at[t as usize];
         sorted[*p as usize] = (slot, imp);
         *p += 1;

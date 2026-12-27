@@ -788,14 +788,17 @@ impl Store {
             return Err(invalid(format!("{} holds added notes; build into another path", self.path.display())));
         }
         let next = inputs.iter().map(|r| r.id.saturating_add(1)).max().unwrap_or(1).max(self.next_id);
-        // Rebuilding unchanged input would only wear the disk; deletions still need restoring.
+        let bytes = build_owned(inputs, self.base.gen() + 1, next, self.store_id);
+        // Rebuilding unchanged input would only wear the disk; compare payload after the 128-byte header.
         if self.base_file.is_some()
             && self.base_dead.is_empty()
-            && self.base.raw() == build_owned(inputs, self.base.gen(), next, self.base.store_id())
+            && self.base.next_id() == next
+            && self.base.store_id() == self.store_id
+            && self.base.raw().len() == bytes.len()
+            && self.base.raw().get(128..) == bytes.get(128..)
         {
             return Ok(());
         }
-        let bytes = build_owned(inputs, self.base.gen() + 1, next, self.store_id);
         replace_file(&self.path, &bytes)?;
         self.load_base()?;
         self.reset_log(log)

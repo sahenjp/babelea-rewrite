@@ -161,7 +161,7 @@ fn speaks_mcp() {
     assert_eq!(replies[0].get("id").unwrap().str(), Some("init"));
     assert_eq!(replies[0].get("result").unwrap().get("protocolVersion").unwrap().str(), Some("2024-11-05"));
     let Some(Json::Arr(tools)) = replies[1].get("result").unwrap().get("tools") else { panic!() };
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 20);
     assert_eq!(text(2), ("saved #1".into(), false));
     assert!(text(3).0.starts_with("[#1 20") && text(3).0.ends_with("] キャッシュの鍵は毎週\n更新する 🎄"));
     assert_eq!(text(4), ("deleted #1".into(), false));

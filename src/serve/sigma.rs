@@ -306,7 +306,7 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
 
     pub fn sigma_capabilities(&self) -> Json {
         obj! {"sigma_phase"=>9u64,"protocol"=>"babelea","bproof_header_bytes"=>64u64,"bproof_span_bytes"=>16u64,"bproof_page_bytes"=>proof::PAGE_BYTES as u64,
-        "bound_bpack"=>self.memory.borrow().main.path().display().to_string(),"bound_mem_repo"=>self.state.config.mem_repo.as_ref().map_or(Json::Null,|p|p.display().to_string().into()),
+        "bound_bpack"=>self.memory.borrow().main.path().display().to_string(),
         "feature_toggles"=>obj!{"bproof_verifier"=>self.state.config.allow_bproof_verifier,"benchmark_suite"=>self.state.config.allow_benchmark_suite},
         "coprocessor"=>obj!{"attached"=>false,"active"=>false},"methods"=>array(["babelea_issue_proof","babelea_verify_proof","babelea_sigma_capabilities","babelea_sigma_bench"])}
     }

@@ -16,6 +16,13 @@ extern "system" {
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInformation) -> i32;
     fn LockFileEx(file: *mut c_void, flags: u32, reserved: u32, low: u32, high: u32, at: *mut Overlapped) -> i32;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    fn ReadFile(
+        file: *mut c_void,
+        buf: *mut c_void,
+        to_read: u32,
+        read: *mut u32,
+        at: *mut Overlapped,
+    ) -> i32;
 }
 
 const FILE_SHARE_ALL: u32 = 0x7;
@@ -102,10 +109,39 @@ pub struct Map(Aligned);
 impl Map {
     pub fn new(f: &File) -> Result<Self> {
         let len = super::map_len(f.metadata()?.len())?;
-        let mut bytes = Aligned::zeroed(len);
-        read_exact_at(f, bytes.as_mut_slice(), 0)?;
+        // Read directly into uninitialised storage to avoid a full-file zeroing pass.
+        let bytes = Aligned::from_len_and_init(len, |buf| read_exact_uninit_at(f, buf, 0))?;
         Ok(Self(bytes))
     }
+}
+
+fn read_exact_uninit_at(f: &File, mut buf: &mut [std::mem::MaybeUninit<u8>], mut off: u64) -> Result<()> {
+    while !buf.is_empty() {
+        let chunk = buf.len().min(u32::MAX as usize) as u32;
+        let mut read = 0u32;
+        let mut at = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: off as u32,
+            offset_high: (off >> 32) as u32,
+            event: std::ptr::null_mut(),
+        };
+        // SAFETY: `f` is a synchronous handle and `buf` holds at least `chunk` writable bytes.
+        let ok = unsafe { ReadFile(f.as_raw_handle(), buf.as_mut_ptr().cast(), chunk, &mut read, &mut at) };
+        if ok == 0 {
+            let e = Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if read == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[read as usize..];
+        off += read as u64;
+    }
+    Ok(())
 }
 
 impl std::ops::Deref for Map {

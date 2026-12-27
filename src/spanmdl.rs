@@ -220,24 +220,37 @@ struct Folded {
     text: String,
 }
 
-const HALF_KANA: &str =
-    "ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
+const HALF_KANA: [char; 56] = [
+    'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー', 'ア', 'イ', 'ウ', 'エ', 'オ',
+    'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ',
+    'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ',
+    'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン',
+];
 
+#[inline]
 fn fold_char(c: char) -> char {
     match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '\u{3000}' => ' ',
-        '\u{ff66}'..='\u{ff9d}' => HALF_KANA.chars().nth(c as usize - 0xff66).unwrap_or(c),
+        '\u{ff66}'..='\u{ff9d}' => HALF_KANA[c as usize - 0xff66],
         _ => c,
     }
 }
 
 /// Composes a kana with a following (han)dakuten.
+#[inline]
 fn voiced(base: char, mark: char) -> Option<char> {
     let shift = match mark {
-        'ﾞ' | '\u{3099}' if "カキクケコサシスセソタチツテトハヒフヘホ".contains(base) => 1,
-        'ﾞ' | '\u{3099}' if base == 'ウ' => return Some('ヴ'),
-        'ﾟ' | '\u{309a}' if "ハヒフヘホ".contains(base) => 2,
+        'ﾞ' | '\u{3099}' => match base {
+            'ウ' => return Some('ヴ'),
+            'カ' | 'キ' | 'ク' | 'ケ' | 'コ' | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ' | 'タ' | 'チ' | 'ツ' | 'テ' | 'ト'
+            | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => 1,
+            _ => return None,
+        },
+        'ﾟ' | '\u{309a}' => match base {
+            'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => 2,
+            _ => return None,
+        },
         _ => return None,
     };
     char::from_u32(base as u32 + shift)
@@ -245,7 +258,26 @@ fn voiced(base: char, mark: char) -> Option<char> {
 
 impl Folded {
     fn new(source: &str) -> Self {
-        let mut f = Self::default();
+        if source.is_ascii() {
+            let n = source.len();
+            let mut chars = Vec::with_capacity(n);
+            let mut src = Vec::with_capacity(n);
+            let mut low_bytes = Vec::with_capacity(n);
+            for (at, &b) in source.as_bytes().iter().enumerate() {
+                let lb = b.to_ascii_lowercase();
+                chars.push(lb as char);
+                src.push((at as u32, (at + 1) as u32));
+                low_bytes.push(lb);
+            }
+            // SAFETY: every byte came from ASCII input lowercased to ASCII.
+            let text = unsafe { String::from_utf8_unchecked(low_bytes) };
+            return Self { chars, src, text };
+        }
+        let mut f = Self {
+            chars: Vec::with_capacity(source.len()),
+            src: Vec::with_capacity(source.len()),
+            text: String::with_capacity(source.len()),
+        };
         for (at, c) in source.char_indices() {
             let (start, end) = (at as u32, (at + c.len_utf8()) as u32);
             if let Some(v) = f.chars.last().and_then(|&b| voiced(b, c)) {
@@ -260,7 +292,7 @@ impl Folded {
                 f.src.push((start, end));
             }
         }
-        f.text = f.chars.iter().collect();
+        f.text.extend(f.chars.iter().copied());
         f
     }
 
@@ -301,9 +333,16 @@ impl SurprisalModel {
     fn learn(&mut self, s: &[char]) {
         for (i, &c) in s.iter().enumerate() {
             self.alphabet.insert(c);
+            let cu = c as u128;
+            let mut ctx = 0u128;
             for order in 0..=i.min(3) {
-                *self.totals.entry(key(&s[i - order..i])).or_default() += 1;
-                *self.grams.entry(key(&s[i - order..=i])).or_default() += 1;
+                if order > 0 {
+                    ctx |= (s[i - order] as u128) << (21 * (order - 1));
+                }
+                let total_k = (ctx << 3) | order as u128;
+                let gram_k = (((ctx << 21) | cu) << 3) | (order + 1) as u128;
+                *self.totals.entry(total_k).or_default() += 1;
+                *self.grams.entry(gram_k).or_default() += 1;
             }
         }
         self.chars += s.len();

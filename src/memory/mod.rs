@@ -1,12 +1,12 @@
-//! Turn-level retrieval memory, cognitive repo, session packing, and repack.
+//! Turn retrieval, temporal grounding, and session packing.
 
-pub mod neveremem;
+pub mod chrono;
 pub mod repack;
 pub mod session;
 
 use crate::json::Json;
 use crate::lex::{fit_tokens, Lexer};
-use crate::sys::crc32c;
+use crate::sys::{crc32c, crc32c_update};
 use crate::text;
 use std::collections::{HashMap, HashSet};
 
@@ -448,9 +448,8 @@ impl MemoryIndex {
                 }
                 let tf = entry
                     .stem_tf
-                    .iter()
-                    .find_map(|&(k, v)| (k == h).then_some(v as f32))
-                    .unwrap_or(0.0);
+                    .binary_search_by_key(&h, |&(k, _)| k)
+                    .map_or(0.0, |i| entry.stem_tf[i].1 as f32);
                 let norm = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (entry.stem_len / avgdl));
                 let add = idf * (tf * (BM25_K1 + 1.0)) / norm.max(1e-6);
                 if add > 0.0 {
@@ -706,6 +705,14 @@ impl MemoryIndex {
         }
     }
 
+    pub(crate) fn visible_turns(&self) -> impl Iterator<Item = &MemoryTurn> {
+        self.turns.iter().filter(|t| t.active && !t.quarantined).map(|t| &t.turn)
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_turns
+    }
+
     /// Returns index statistics over active and inactive stored turns.
     pub fn stats(&self) -> MemoryStats {
         let mut sessions = HashSet::new();
@@ -849,11 +856,10 @@ impl MemoryIndex {
         if payload.len() / MIN_TURN_RECORD_LEN < turn_count {
             return None;
         }
-        let mut checked = Vec::with_capacity(bytes.len());
-        checked.extend_from_slice(&bytes[..21]);
-        checked.extend_from_slice(&[0u8; 4]);
-        checked.extend_from_slice(payload);
-        if crc32c(&checked) != expected_crc {
+        let mut crc = crc32c_update(0, &bytes[..21]);
+        crc = crc32c_update(crc, &[0u8; 4]);
+        crc = crc32c_update(crc, payload);
+        if crc != expected_crc {
             return None;
         }
 

@@ -44,18 +44,26 @@ pub fn today() -> i32 {
     crate::sys::unix_now_secs().map_or(0, crate::sys::local_day)
 }
 
+/// U+FF61..=U+FF9F mapped to full-width equivalents.
+const WIDE_KANA: [char; 63] = [
+    '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー',
+    'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ',
+    'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ',
+    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '゛', '゜',
+];
+
 /// Folds half-width katakana to full width, composing following sound marks.
 ///
 /// Also composes U+3099 and U+309A after full-width katakana.
 pub fn fold_halfwidth_kana(s: &str) -> String {
-    // U+FF61..=U+FF9F in order.
-    const WIDE: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
-    let wide: Vec<char> = WIDE.chars().collect();
+    if s.is_ascii() {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         let c = match c {
-            '\u{ff61}'..='\u{ff9f}' => wide[c as usize - 0xff61],
+            '\u{ff61}'..='\u{ff9f}' => WIDE_KANA[c as usize - 0xff61],
             _ => c,
         };
         match chars.peek().and_then(|&mark| compose_kana(c, mark)) {
