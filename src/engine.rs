@@ -71,7 +71,10 @@ pub struct EngineState {
     revision: (u64, u64, u64, u64),
     facts_file: Stamp,
     turns_file: Stamp,
+    mount_shards: HashMap<(String, PathBuf), (ShardKey, ShardEntry)>,
 }
+
+type ShardKey = (Stamp, (u64, u64, u64, u64));
 
 #[derive(Default)]
 struct RetrievalIndexes {
@@ -165,11 +168,12 @@ pub(crate) fn has_metadata(store: &Store) -> Result<bool> {
 }
 
 /// Replaces a sidecar under the next revision and retires the legacy JSON.
-fn save_sidecar(store: &Path, names: (&str, &str), encode: impl FnOnce(u64) -> Vec<u8>) -> Result<Stamp> {
+fn save_sidecar(store: &Path, names: (&str, &str), encode: impl FnOnce(u64) -> Result<Vec<u8>>) -> Result<Stamp> {
     // Revisions distinguish consecutive writes even when file identities repeat.
     let next = sidecar_stamp(store, names)?.1.wrapping_add(1).max(1);
+    let bytes = encode(next)?;
     let path = sidecar(store, names.0);
-    replace_file(&path, &encode(next))?;
+    replace_file(&path, &bytes)?;
     match std::fs::remove_file(sidecar(store, names.1)) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -288,7 +292,19 @@ fn retirements(facts: &FactStore, emitted: &[u64], shown: &[(u64, &str)], opt: &
             let peers = facts.facts().filter(|f| f.slot_key == old.slot_key && f.kind == old.kind);
             peers.map(|f| f.id).filter(|&new| new > id && current(new)).max()
         };
-        let successor = facts.superseded_by(id).filter(|&new| current(new)).or_else(same_slot).map(|new| {
+        let chained = || {
+            let mut visited = HashSet::new();
+            visited.insert(id);
+            let mut cur = facts.superseded_by(id)?;
+            while visited.insert(cur) {
+                if current(cur) {
+                    return Some(cur);
+                }
+                cur = facts.superseded_by(cur)?;
+            }
+            None
+        };
+        let successor = chained().or_else(same_slot).map(|new| {
             let seen = shown.iter().find(|c| c.0 == new).map(|c| c.1.to_string());
             let full = || bounded(facts.get(new).map_or("", |f| &f.text), opt.excerpt.min(opt.budget)).0;
             (new, seen.unwrap_or_else(full))
@@ -394,6 +410,7 @@ impl EngineState {
             config,
             tombstone_path: None,
             revision: mem.main.revision(),
+            mount_shards: HashMap::new(),
         })
     }
 
@@ -437,7 +454,9 @@ impl EngineState {
     fn forget_turns(&mut self, store: &Store, fact_id: u64) -> Result<()> {
         let mut turns = load_turns(store.path())?;
         if turns.delete_by_fact_id(fact_id) > 0 {
-            self.turns_file = save_sidecar(store.path(), TURNS, |revision| turns.to_binary(revision))?;
+            self.turns_file = save_sidecar(store.path(), TURNS, |revision| {
+                turns.try_to_binary(revision).ok_or_else(|| Error::new(ErrorKind::InvalidData, "turns exceed binary format"))
+            })?;
             self.turns = Some(turns);
         }
         Ok(())
@@ -465,7 +484,7 @@ impl EngineState {
     fn save(&mut self, store: &Store) -> Result<()> {
         let facts = self.facts.as_ref().expect("facts are loaded before use");
         let print = covered(store, facts);
-        self.facts_file = save_sidecar(store.path(), FACTS, |revision| facts.to_binary(revision, print))?;
+        self.facts_file = save_sidecar(store.path(), FACTS, |revision| facts.try_to_binary(revision, print))?;
         if let Some(path) = &self.tombstone_path {
             let ids = facts.facts().filter(|f| facts.is_tombstoned(f.id)).map(|f| Json::from(f.id.to_string())).collect();
             replace_file(path, Json::Arr(ids).to_string().as_bytes())?;
@@ -962,10 +981,16 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
     pub fn memory_append(&mut self, turn: MemoryTurn, fact_id: Option<u64>) -> Result<usize> {
         let store = &mut self.memory.borrow_mut().main;
         let _lock = store.lock()?;
-        // Read under the lock so no peer's turn can be overwritten.
-        let mut turns = load_turns(store.path())?;
+        // Reuse cached turns under the lock unless a peer modified the sidecar.
+        let current = sidecar_stamp(store.path(), TURNS)?;
+        let mut turns = match self.state.turns.take().filter(|_| current == self.state.turns_file) {
+            Some(turns) => turns,
+            None => load_turns(store.path())?,
+        };
         turns.ingest_with_fact_id(turn, fact_id);
-        self.state.turns_file = save_sidecar(store.path(), TURNS, |revision| turns.to_binary(revision))?;
+        self.state.turns_file = save_sidecar(store.path(), TURNS, |revision| {
+            turns.try_to_binary(revision).ok_or_else(|| Error::new(ErrorKind::InvalidData, "turns exceed binary format"))
+        })?;
         let n = turns.active_count();
         self.state.turns = Some(turns);
         Ok(n)
@@ -1093,18 +1118,42 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
             };
             retired.extend(found.into_iter().map(|r| SourcedRetirement::mounted(source, r)));
         }
+        let mut pin_materialized = false;
         if let Some((source, id)) = &pin {
             let shown = candidates.iter().any(|c| c.source == *source && c.candidate.fact_id == *id);
-            let facts = self.state.facts.as_ref().filter(|_| !shown && source.is_empty());
-            if let Some(f) = facts.filter(|f| f.is_live(*id) && !f.is_challenger(*id)).and_then(|f| f.get(*id)) {
-                let c = SessionCandidate { fact_id: *id, text: f.text.clone(), score: 1., version: 1 };
-                candidates.push(SourcedCandidate::main(c));
+            if shown {
+                pin_materialized = true;
+            } else if source.is_empty() {
+                if let Some(f) = self
+                    .state
+                    .facts
+                    .as_ref()
+                    .filter(|f| f.is_live(*id) && !f.is_challenger(*id))
+                    .and_then(|f| f.get(*id))
+                {
+                    let c = SessionCandidate { fact_id: *id, text: f.text.clone(), score: 1., version: 1 };
+                    candidates.push(SourcedCandidate::main(c));
+                    pin_materialized = true;
+                }
+            } else if let Some(m) = self.memory.borrow().mounts.iter().find(|m| m.name == *source) {
+                let facts = load_facts(&m.store)?;
+                let found = facts
+                    .facts()
+                    .find(|f| f.id & DERIVED_BIT == 0 && (f.id & MOUNTED_ID) == *id)
+                    .filter(|f| facts.is_live(f.id) && !facts.is_challenger(f.id));
+                if let Some(f) = found {
+                    let c = SessionCandidate { fact_id: *id, text: f.text.clone(), score: 1., version: 1 };
+                    candidates.push(SourcedCandidate { source: source.clone(), candidate: c });
+                    pin_materialized = true;
+                }
             }
         }
         let packer = self.state.session_mut(session, config);
         packer.configure(config);
-        if let Some((source, id)) = &pin {
-            packer.pin_key(source, *id);
+        if pin_materialized {
+            if let Some((source, id)) = &pin {
+                packer.pin_key(source, *id);
+            }
         }
         let mut pack = packer.pack_turn_sourced(q, &candidates, &retired);
         pack.emitted_fact_ids = pack
@@ -1132,7 +1181,7 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
 
     pub fn stigmergy(&mut self, q: &str, opt: &QueryOptions, waves: usize) -> Result<StigmergyResult> {
         self.facts()?;
-        let shard = |name: &str, facts: &FactStore| {
+        let build = |name: &str, facts: &FactStore| {
             let (domain, name) = name.split_once(':').unwrap_or(("knowledge", name));
             let records = facts
                 .facts()
@@ -1141,11 +1190,26 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
                 .collect();
             ShardEntry { name: name.into(), domain: domain.into(), records }
         };
-        let mut shards = vec![shard("main", self.state.facts())];
-        for m in &self.memory.borrow().mounts {
-            shards.push(shard(&m.name, &load_facts(&m.store)?));
+        let mem = self.memory.borrow();
+        let active: HashSet<(String, PathBuf)> =
+            mem.mounts.iter().map(|m| (m.name.clone(), m.store.path().to_path_buf())).collect();
+        self.state.mount_shards.retain(|k, _| active.contains(k));
+        for m in &mem.mounts {
+            let map_key = (m.name.clone(), m.store.path().to_path_buf());
+            let key = (facts_stamp(m.store.path())?, m.store.revision());
+            let stale = self.state.mount_shards.get(&map_key).is_none_or(|(k, _)| *k != key);
+            if stale {
+                let entry = build(&m.name, &load_facts(&m.store)?);
+                self.state.mount_shards.insert(map_key, (key, entry));
+            }
         }
-        let refs = shards.iter().map(|s| s as &dyn ShardSource).collect::<Vec<_>>();
+        let main = build("main", self.state.facts());
+        let mut refs: Vec<&dyn ShardSource> = Vec::with_capacity(1 + mem.mounts.len());
+        refs.push(&main);
+        for m in &mem.mounts {
+            let map_key = (m.name.clone(), m.store.path().to_path_buf());
+            refs.push(&self.state.mount_shards[&map_key].1);
+        }
         Ok(federated::stigmergic_pack(
             &refs,
             q,
@@ -1242,5 +1306,89 @@ mod tests {
         }
         assert_eq!(engine.state.sessions.len(), MAX_SESSIONS);
         assert!(!engine.state.sessions.contains_key("2") && engine.state.sessions.contains_key("3"));
+    }
+
+    #[test]
+    fn retirements_walk_superseded_chains_transitively() {
+        let mut facts = FactStore::default();
+        facts.apply_write(Fact::statement(1, "Alice lives in Paris since 2019.", "p", 20_000, TrustTier::L0Staging));
+        facts.apply_write(Fact::statement(2, "Alice lives in Tokyo since 2020.", "p", 20_000, TrustTier::L0Staging));
+        facts.apply_write(Fact::statement(3, "Alice lives in Osaka since 2022.", "p", 20_000, TrustTier::L2Verified));
+        let found = retirements(&facts, &[1], &[], &QueryOptions::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].successor.as_ref().map(|s| s.0), Some(3));
+    }
+
+    #[test]
+    fn session_turn_loads_mounted_pin_and_skips_missing() {
+        let t = Tmp(std::env::temp_dir().join(format!("bab-engine-pin-{}", std::process::id())));
+        std::fs::create_dir(&t.0).unwrap();
+        let main = Store::open(&t.0.join("main.bab"), true).unwrap();
+        let mount_path = t.0.join("ext.bab");
+        {
+            let ext = Store::open(&mount_path, true).unwrap();
+            let mut ext_engine = BabeleaEngine::new(Memory::new(ext, vec![]), EngineConfig::default()).unwrap();
+            ext_engine
+                .rebuild(vec![(1, Fact::statement(0, "Mounted secret gateway alpha.", "p", 20_000, TrustTier::L2Verified))])
+                .unwrap();
+        }
+        let mount = crate::serve::Mount { name: "ext".into(), store: Store::open(&mount_path, false).unwrap() };
+        let mut engine = BabeleaEngine::new(Memory::new(main, vec![mount]), EngineConfig::default()).unwrap();
+        let pinned_id = (1u64 << 48) | 1;
+        let pack = engine
+            .session_turn("s", "unrelated query", &QueryOptions::default(), SessionConfig::default(), Some(pinned_id))
+            .unwrap();
+        assert!(pack.emitted_fact_ids.contains(&pinned_id), "{pack:?}");
+        let missing = (1u64 << 48) | 999;
+        let pack = engine
+            .session_turn("s2", "unrelated query", &QueryOptions::default(), SessionConfig::default(), Some(missing))
+            .unwrap();
+        assert!(!pack.emitted_fact_ids.contains(&missing), "{pack:?}");
+    }
+
+    #[test]
+    fn stigmergy_caches_mount_shards() {
+        let t = Tmp(std::env::temp_dir().join(format!("bab-engine-stig-{}", std::process::id())));
+        std::fs::create_dir(&t.0).unwrap();
+        let main = Store::open(&t.0.join("main.bab"), true).unwrap();
+        let mount_path = t.0.join("ext.bab");
+        {
+            let ext = Store::open(&mount_path, true).unwrap();
+            let mut ext_engine = BabeleaEngine::new(Memory::new(ext, vec![]), EngineConfig::default()).unwrap();
+            ext_engine
+                .rebuild(vec![(1, Fact::statement(0, "checkout calls pay_gw_99", "p", 20_000, TrustTier::L2Verified))])
+                .unwrap();
+        }
+        let mount = crate::serve::Mount { name: "ops:pay".into(), store: Store::open(&mount_path, false).unwrap() };
+        let mut engine = BabeleaEngine::new(Memory::new(main, vec![mount]), EngineConfig::default()).unwrap();
+        assert!(engine.state.mount_shards.is_empty());
+        let r1 = engine.stigmergy("checkout pay_gw_99", &QueryOptions::default(), 2).unwrap();
+        assert!(!r1.passthrough && engine.state.mount_shards.len() == 1);
+        let r2 = engine.stigmergy("checkout pay_gw_99", &QueryOptions::default(), 2).unwrap();
+        assert_eq!(r1.intrinsic_premise, r2.intrinsic_premise);
+    }
+
+    #[test]
+    fn memory_append_reuses_turns_and_picks_up_peer_writes() {
+        let t = Tmp(std::env::temp_dir().join(format!("bab-engine-turns-{}", std::process::id())));
+        std::fs::create_dir(&t.0).unwrap();
+        let path = t.0.join("m.bab");
+        let open = |create| {
+            let mem = Memory::new(Store::open(&path, create).unwrap(), vec![]);
+            BabeleaEngine::new(mem, EngineConfig::default()).unwrap()
+        };
+        let mut e1 = open(true);
+        let turn = |id: &str| MemoryTurn {
+            session: "s".into(),
+            turn_id: id.into(),
+            day: 20_000,
+            text: format!("message {id}"),
+            speaker: None,
+        };
+        assert_eq!(e1.memory_append(turn("t1"), None).unwrap(), 1);
+        assert_eq!(e1.memory_append(turn("t2"), None).unwrap(), 2);
+        let mut e2 = open(false);
+        assert_eq!(e2.memory_append(turn("t3"), None).unwrap(), 3);
+        assert_eq!(e1.memory_append(turn("t4"), None).unwrap(), 4);
     }
 }

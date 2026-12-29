@@ -256,6 +256,9 @@ fn top_into(
 ) {
     let q16 = |w: f32| (w * 65536.0) as u16;
     best.clear();
+    if k == 0 {
+        return;
+    }
     if best.capacity() < 4 * k {
         best.reserve(4 * k - best.capacity());
     }
@@ -828,5 +831,15 @@ mod tests {
         assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
         assert!(heap_key(f32::MAX, 0) > heap_key(4294.0, 0));
         assert_eq!(u32::MAX - heap_key(f32::MAX, 7) as u32, 7);
+    }
+
+    #[test]
+    fn top_zero_returns_empty() {
+        let s = seg(&[("s", 0, "word")]);
+        let mut acc = Acc::default();
+        acc.reset(s.slots());
+        acc.add_term(&s, Lexer::new().hash("word").unwrap(), 5000);
+        let got = top(&[acc], &[View { seg: &s, dead: &[] }], (0.0, 0.0), 0, &mut vec![]);
+        assert!(got.is_empty());
     }
 }

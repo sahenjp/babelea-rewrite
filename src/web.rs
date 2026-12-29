@@ -104,18 +104,60 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
-fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
-    let mut out = vec![];
-    loop {
-        let end = body.windows(2).position(|w| w == b"\r\n")?;
-        let size = std::str::from_utf8(&body[..end]).ok()?.split(';').next()?.trim();
-        let size = usize::from_str_radix(size, 16).ok()?;
-        body = &body[end + 2..];
-        if size == 0 {
-            return Some(out);
+/// Incremental chunked-body parser; keeps its cursor across reads.
+struct Chunked {
+    /// Offset in the response body of the next chunk header.
+    at: usize,
+    /// Body bytes already searched for a header terminator.
+    line: usize,
+    /// A parsed chunk size still waiting for its data.
+    pending: Option<usize>,
+    done: bool,
+    out: Vec<u8>,
+}
+
+impl Chunked {
+    fn new(at: usize) -> Self {
+        Self { at, line: 0, pending: None, done: false, out: vec![] }
+    }
+
+    /// Consumes whole chunks; `None` marks malformed framing.
+    fn feed(&mut self, body: &[u8]) -> Option<()> {
+        while !self.done {
+            let size = match self.pending {
+                Some(n) => n,
+                None => {
+                    let rest = body.get(self.at..)?;
+                    // Keep a 1-byte overlap: the terminator can straddle reads.
+                    let start = self.line.saturating_sub(1);
+                    let Some(p) = rest.get(start..).and_then(|r| r.windows(2).position(|w| w == b"\r\n"))
+                    else {
+                        self.line = rest.len();
+                        return Some(());
+                    };
+                    let end = p + start;
+                    let size =
+                        usize::from_str_radix(std::str::from_utf8(&rest[..end]).ok()?.split(';').next()?.trim(), 16)
+                            .ok()?;
+                    self.at += end + 2;
+                    if size == 0 {
+                        self.done = true;
+                        return Some(());
+                    }
+                    self.line = 0;
+                    size
+                }
+            };
+            let full = self.at.checked_add(size)?.checked_add(2)?;
+            if body.len() < full {
+                self.pending = Some(size);
+                return Some(());
+            }
+            self.out.extend_from_slice(&body[self.at..self.at + size]);
+            self.at += size + 2;
+            self.pending = None;
         }
-        out.extend_from_slice(body.get(..size)?);
-        body = body.get(size.checked_add(2)?..)?;
+        Some(())
     }
 }
 
@@ -167,9 +209,14 @@ fn get(url: &LoopbackUrl, target: &str) -> Result<Vec<u8>, WebError> {
     let mut raw = vec![];
     let mut buf = [0u8; 8192];
     let mut head: Option<(Head, usize)> = None;
+    // Raw bytes already searched for the head terminator, and completed reads.
+    let (mut scanned, mut reads) = (0usize, 0usize);
+    let mut chunks: Option<Chunked> = None;
     loop {
         if head.is_none() {
-            if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            // Keep a 3-byte overlap: the terminator can straddle reads.
+            let start = scanned.saturating_sub(3);
+            if let Some(split) = raw[start..].windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + start) {
                 let h = Head::parse(&raw[..split])?;
                 // Answer errors at once; a kept-alive server may never close.
                 match h.status {
@@ -180,19 +227,35 @@ fn get(url: &LoopbackUrl, target: &str) -> Result<Vec<u8>, WebError> {
                 if !h.chunked && h.length.is_some_and(|n| n > MAX_RESPONSE) {
                     return Err(WebError::Malformed("response: too large"));
                 }
+                if h.chunked {
+                    // `feed` sees the body past the head, so the cursor starts at 0.
+                    chunks = Some(Chunked::new(0));
+                }
+                scanned = split + 4;
                 head = Some((h, split + 4));
+            } else {
+                scanned = raw.len();
             }
         }
         if let Some((h, at)) = &head {
             let body = &raw[*at..];
             let complete = if h.chunked {
-                body.ends_with(b"\r\n\r\n") && dechunk(body).is_some()
+                let Some(c) = chunks.as_mut() else { return Err(WebError::Malformed("chunked body")) };
+                if c.feed(body).is_none() {
+                    return Err(WebError::Malformed("chunked body"));
+                }
+                c.done
             } else {
                 h.length.is_some_and(|n| body.len() >= n)
             };
             if complete {
                 break;
             }
+        }
+        reads += 1;
+        // A clockless host cannot wait out a dribbling server, so reads are capped.
+        if reads > MAX_RESPONSE {
+            return Err(WebError::Malformed("response: timed out"));
         }
         let left = deadline.checked_sub(now()).filter(|d| !d.is_zero());
         stream.set_read_timeout(Some(left.ok_or(WebError::Malformed("response: timed out"))?))?;
@@ -206,10 +269,11 @@ fn get(url: &LoopbackUrl, target: &str) -> Result<Vec<u8>, WebError> {
         }
     }
     let (head, at) = head.ok_or(WebError::Malformed("response"))?;
-    let body = &raw[at..];
     if head.chunked {
-        return dechunk(body).ok_or(WebError::Malformed("chunked body"));
+        // The trailer after the zero chunk is ignored, as before.
+        return chunks.filter(|c| c.done).map(|c| c.out).ok_or(WebError::Malformed("chunked body"));
     }
+    let body = &raw[at..];
     match head.length {
         Some(n) => body.get(..n).map(<[u8]>::to_vec).ok_or(WebError::Malformed("response: truncated")),
         None => Ok(body.to_vec()),
@@ -696,6 +760,52 @@ mod tests {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"result\r\n6\r\ns\":[]}\r\n0\r\n\r\n".into(),
         );
         assert!(search(&url, "q").unwrap().is_empty());
+    }
+
+    /// Answers one byte per write, so the client reassembles every frame.
+    fn dribble(response: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut open = vec![];
+            for mut s in listener.incoming().flatten() {
+                let _ = s.read(&mut [0; 1024]);
+                for b in response.bytes() {
+                    let _ = s.write_all(&[b]);
+                    let _ = s.flush();
+                }
+                // Kept open: dropping mid-dribble would reset the client.
+                open.push(s);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn dribbled_responses_parse_incrementally() {
+        let body = r#"{"results":[{"title":"a","url":"u","content":"c"}]}"#;
+        let plain = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert_eq!(search(&dribble(plain), "q").unwrap(), [result("a", "u", "c")]);
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"result\r\n6\r\ns\":[]}\r\n0\r\n\r\n".to_string();
+        assert!(search(&dribble(chunked), "q").unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunked_parser_keeps_its_cursor() {
+        let mut c = Chunked::new(0);
+        let full = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        for i in 1..=full.len() {
+            c.feed(&full[..i]).unwrap();
+            if c.done {
+                break;
+            }
+        }
+        assert!(c.done);
+        assert_eq!(c.out, b"Wikipedia");
+        let mut bad = Chunked::new(0);
+        assert!(bad.feed(b"zz\r\n").is_none());
+        let mut huge = Chunked::new(0);
+        assert!(huge.feed(b"ffffffffffffffff\r\n").is_none());
     }
 
     #[test]

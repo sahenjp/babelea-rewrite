@@ -60,7 +60,8 @@ type FeatureMap<T> = FxMap<u64, T>;
 #[derive(Debug)]
 struct Posting {
     turn: u32,
-    position: u16,
+    /// First source byte offset within the turn text; `u32::MAX` means unknown.
+    position: u32,
     count: u8,
 }
 
@@ -186,8 +187,13 @@ impl ChronoStateEngine {
         let session = self.start_session(&first);
         let first_id = self.index_turn(first, session);
         for turn in turns {
-            assert_eq!(turn.session_id, self.turns[first_id].turn.session_id);
-            self.index_turn(turn, session);
+            // A mismatched ID would merge two exchanges; start its own session instead.
+            if turn.session_id == self.turns[first_id].turn.session_id {
+                self.index_turn(turn, session);
+            } else {
+                let other = self.start_session(&turn);
+                self.index_turn(turn, other);
+            }
         }
     }
 
@@ -225,11 +231,11 @@ impl ChronoStateEngine {
         let mut ids: Vec<_> = extracted
             .ids
             .into_iter()
-            .zip(extracted.positions.into_iter().map(|position| position.min(u16::MAX as usize) as u16))
+            .zip(extracted.positions.into_iter().map(|position| position.min(u32::MAX as usize) as u32))
             .collect();
         for mention in &calendar {
             ids.extend(
-                mention.atoms().iter().map(|atom| (features::feature(FeatureKind::Calendar, atom), u16::MAX)),
+                mention.atoms().iter().map(|atom| (features::feature(FeatureKind::Calendar, atom), u32::MAX)),
             );
         }
         if let Some(date) = turn.date {
@@ -243,7 +249,7 @@ impl ChronoStateEngine {
                     features::feature(FeatureKind::Calendar, &format!("ymd:{date}")),
                 ]
             });
-            ids.extend(date_features.iter().map(|&id| (id, u16::MAX)));
+            ids.extend(date_features.iter().map(|&id| (id, u32::MAX)));
         }
         ids.sort_unstable();
         let mut terms = Vec::new();
@@ -495,6 +501,30 @@ mod tests {
         assert!(row.turn.text.contains(excerpt) && found.context.contains(excerpt));
         assert_eq!(found.estimated_tokens, estimate_tokens(&found.context));
         assert!(found.estimated_tokens <= 65);
+    }
+
+    #[test]
+    fn feature_positions_anchor_excerpts_past_64_kib() {
+        let mut engine = ChronoStateEngine::new();
+        let filler = "The morning report lists the staging mirrors and their ports. ";
+        let mut text = String::new();
+        while text.len() < 70_000 {
+            text.push_str(filler);
+        }
+        text.push_str("2024-05-08 群青の陶器は札幌で買った。");
+        text.push_str(&"土曜の市場で古い道具を見つけた。".repeat(20));
+        let anchor = text.find("群青").unwrap();
+        assert!(anchor > 65_535, "anchor at {anchor}");
+        engine.append_turn(Turn::new("1", "s1", "美咲", text.clone(), None));
+
+        let found = engine.query("群青の陶器", 90);
+        let excerpt = found.turns[0].excerpt.expect("the record must be excerpted");
+        assert!(excerpt.contains("群青の陶器"), "{excerpt}");
+        assert!(text.contains(excerpt));
+        if excerpt.contains("2024-05-08") {
+            assert!(found.context.contains("[ymd:2024-05-08]"), "{}", found.context);
+        }
+        assert!(found.estimated_tokens <= 90);
     }
 
     #[test]

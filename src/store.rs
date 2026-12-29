@@ -18,9 +18,16 @@ use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-/// Version 1 is `magic, gen`; version 2 adds the store id.
+/// Version 1 is `magic, gen`; version 2 adds the store id; version 3 checksums record prefixes.
 const LOG_MAGIC_V1: [u8; 8] = *b"BABLOG\x01\0";
-const LOG_MAGIC: [u8; 8] = *b"BABLOG\x02\0";
+const LOG_MAGIC_V2: [u8; 8] = *b"BABLOG\x02\0";
+const LOG_MAGIC: [u8; 8] = *b"BABLOG\x03\0";
+/// Record prefix `len, payload crc` of versions 1 and 2.
+const FRAME_V2: usize = 8;
+/// Version 3 appends a checksum of the version 2 prefix.
+const FRAME: usize = 12;
+/// Largest log that is written or replayed.
+const MAX_LOG: u64 = 256 << 20;
 const LOCK_MAGIC_V1: [u8; 8] = *b"BABLCK\x01\0";
 const LOCK_MAGIC: [u8; 8] = *b"BABLCK\x02\0";
 /// Log size that triggers folding it into the base.
@@ -73,6 +80,8 @@ struct LogHead {
     /// 0 in version 1 logs.
     id: u64,
     len: u64,
+    /// Bytes before each record's payload.
+    frame: usize,
 }
 
 /// Returns `None` without a complete header.
@@ -81,13 +90,15 @@ fn log_head(log: &File) -> Option<LogHead> {
     read_exact_at(log, &mut h[..16], 0).ok()?;
     let word = |h: &[u8]| u64::from_le_bytes(h.try_into().unwrap());
     if h[..8] == LOG_MAGIC_V1 {
-        return Some(LogHead { gen: word(&h[8..16]), id: 0, len: 16 });
+        return Some(LogHead { gen: word(&h[8..16]), id: 0, len: 16, frame: FRAME_V2 });
     }
-    if h[..8] != LOG_MAGIC {
-        return None;
-    }
+    let frame = match h[..8].try_into().unwrap() {
+        LOG_MAGIC => FRAME,
+        LOG_MAGIC_V2 => FRAME_V2,
+        _ => return None,
+    };
     read_exact_at(log, &mut h[16..], 16).ok()?;
-    Some(LogHead { gen: word(&h[8..16]), id: word(&h[16..]), len: 24 })
+    Some(LogHead { gen: word(&h[8..16]), id: word(&h[16..]), len: 24, frame })
 }
 
 /// Returns the header of the log at `path` and whether records follow it.
@@ -174,7 +185,7 @@ fn check_wal(log: &File, path: &Path) -> Result<()> {
     let n = log.metadata()?.len().min(8) as usize;
     let mut head = [0u8; 8];
     read_exact_at(log, &mut head[..n], 0)?;
-    if ![LOG_MAGIC_V1, LOG_MAGIC].iter().any(|m| head[..n] == m[..n]) {
+    if ![LOG_MAGIC_V1, LOG_MAGIC_V2, LOG_MAGIC].iter().any(|m| head[..n] == m[..n]) {
         return Err(invalid(format!("{}: invalid WAL, refusing to overwrite it", path.display())));
     }
     Ok(())
@@ -189,6 +200,13 @@ fn has_stale_records(path: &Path, gen: u64) -> Result<bool> {
     };
     let len = log.metadata()?.len();
     Ok(log_head(&log).is_some_and(|h| len > h.len && h.gen < gen))
+}
+
+/// Returns the generation stamped in the base at `path`, if readable.
+fn disk_gen(path: &Path) -> Option<u64> {
+    let mut gen = [0; 8];
+    read_exact_at(&File::open(path).ok()?, &mut gen, 8).ok()?;
+    Some(u64::from_le_bytes(gen))
 }
 
 /// What the lockfile says about the store.
@@ -342,7 +360,7 @@ impl Store {
 
     fn refresh_from(&mut self, locked: Option<&File>) -> Result<()> {
         for _ in 0..8 {
-            if file_identity(&self.path)? != self.base_file {
+            if self.base_replaced()? {
                 self.load_base()?;
             }
             let opened;
@@ -376,6 +394,12 @@ impl Store {
             // The base was replaced meanwhile.
         }
         Err(Error::other(format!("{}: log is newer than the index", self.path.display())))
+    }
+
+    /// File identities are reused, so also compare the generation on disk.
+    fn base_replaced(&self) -> Result<bool> {
+        Ok(file_identity(&self.path)? != self.base_file
+            || self.base_file.is_some() && disk_gen(&self.path).is_some_and(|g| g != self.base.gen()))
     }
 
     /// Inodes are reused, so also check that the last applied record is still there.
@@ -414,7 +438,12 @@ impl Store {
     fn replay(&mut self, mut log: &File) -> Result<()> {
         let Some(head) = log_head(log) else { return Ok(()) };
         self.log_at = self.log_at.max(head.len);
-        if log.metadata()?.len() <= self.log_at {
+        let len = log.metadata()?.len();
+        if len > MAX_LOG {
+            let msg = format!("{}: log of {len} bytes is too large; log left untouched", self.path.display());
+            return Err(Error::new(ErrorKind::InvalidData, msg));
+        }
+        if len <= self.log_at {
             return Ok(());
         }
         let mut b = vec![];
@@ -422,8 +451,8 @@ impl Store {
         let records = loop {
             b.clear();
             log.seek(SeekFrom::Start(self.log_at))?;
-            log.read_to_end(&mut b)?;
-            match scan(&b) {
+            log.take(MAX_LOG - self.log_at).read_to_end(&mut b)?;
+            match scan(&b, head.frame) {
                 Ok(records) => break records,
                 // An unlocked read can straddle a writer replacing a torn tail, so look again.
                 Err(_) if attempts < 2 => std::thread::sleep(std::time::Duration::from_millis(5)),
@@ -556,7 +585,7 @@ impl Store {
 
     /// Makes `self.wal` the only log that may hold unfolded records.
     fn take_over(&mut self, lock: &File) -> Result<()> {
-        if file_identity(&self.path)? != self.base_file {
+        if self.base_replaced()? {
             self.load_base()?;
         }
         let default = log_path(&self.path);
@@ -649,9 +678,22 @@ impl Store {
     }
 
     fn append(&mut self, log: &mut Log, payload: &[u8]) -> Result<()> {
-        let mut b = (payload.len() as u32).to_le_bytes().to_vec();
-        b.extend_from_slice(&crc32c(payload).to_le_bytes());
-        b.extend_from_slice(payload);
+        // A compaction may have replaced the base and then failed.
+        if disk_gen(&self.path).is_some_and(|g| g > self.base.gen()) {
+            self.load_base()?;
+        }
+        // Writing without a current header would overwrite it, so finish the reset first.
+        let head = match log_head(log.file()?) {
+            Some(h) if h.gen == self.base.gen() && self.log_at >= h.len => h,
+            _ => {
+                self.reset_log(log)?;
+                log_head(log.file()?).ok_or_else(|| Error::other("log header missing after reset"))?
+            }
+        };
+        if self.log_at.saturating_add((head.frame + payload.len()) as u64) > MAX_LOG {
+            return Err(invalid(format!("record would grow the log past {MAX_LOG} bytes")));
+        }
+        let b = record(payload, head.frame);
         let file = log.file()?;
         if let Err(e) = write_all_at(file, &b, self.log_at).and_then(|_| file.sync_data()) {
             let _ = file.set_len(self.log_at);
@@ -868,42 +910,78 @@ fn decode_all(b: &[u8]) -> Option<Vec<Change>> {
     Some(out)
 }
 
-/// Returns the payload of a complete, checksummed record at the start of `b`.
-fn framed(b: &[u8]) -> Option<&[u8]> {
+/// Prefixes `payload` for a log with `frame`-byte prefixes.
+fn record(payload: &[u8], frame: usize) -> Vec<u8> {
+    let mut b = (payload.len() as u32).to_le_bytes().to_vec();
+    b.extend_from_slice(&crc32c(payload).to_le_bytes());
+    if frame == FRAME {
+        b.extend_from_slice(&crc32c(&b).to_le_bytes());
+    }
+    b.extend_from_slice(payload);
+    b
+}
+
+/// Whether the version 3 prefix at the start of `b` passes its own checksum.
+fn sound_prefix(b: &[u8]) -> bool {
+    b.get(..FRAME).is_some_and(|p| crc32c(&p[..8]).to_le_bytes() == p[8..])
+}
+
+/// Returns the unverified payload and its stored checksum from the record at the start of `b`.
+fn claimed(b: &[u8], frame: usize) -> Option<(&[u8], u32)> {
     let (len, rest) = b.split_first_chunk::<4>()?;
-    let (crc, rest) = rest.split_first_chunk::<4>()?;
-    let rec = rest.get(..u32::from_le_bytes(*len) as usize).filter(|r| !r.is_empty())?;
-    (crc32c(rec) == u32::from_le_bytes(*crc)).then_some(rec)
+    let crc = rest.first_chunk::<4>()?;
+    if frame == FRAME && !sound_prefix(b) {
+        return None;
+    }
+    let rec = b.get(frame..)?.get(..u32::from_le_bytes(*len) as usize).filter(|r| !r.is_empty())?;
+    Some((rec, u32::from_le_bytes(*crc)))
+}
+
+/// Returns the payload of a complete, checksummed record at the start of `b`.
+fn framed(b: &[u8], frame: usize) -> Option<&[u8]> {
+    claimed(b, frame).filter(|&(rec, crc)| crc32c(rec) == crc).map(|x| x.0)
 }
 
 /// Whether the unreadable end of a log can only be an unfinished final record.
-fn torn(rest: &[u8]) -> bool {
+fn torn(rest: &[u8], frame: usize) -> bool {
     let zeros = |b: &[u8]| b.iter().all(|&x| x == 0);
-    let Some(len) = rest.first_chunk::<4>().filter(|_| rest.len() >= 8 && !zeros(rest)) else { return true };
-    let end = (u32::from_le_bytes(*len) as usize).saturating_add(8);
+    let Some(len) = rest.first_chunk::<4>().filter(|_| rest.len() >= frame && !zeros(rest)) else { return true };
+    let end = (u32::from_le_bytes(*len) as usize).saturating_add(frame);
     if rest.get(end..).is_some_and(|after| !zeros(after)) {
         return false;
     }
+    // A checksummed length is trustworthy, so record text is never mistaken for later records.
+    if frame == FRAME && sound_prefix(rest) {
+        return true;
+    }
     // A damaged length can swallow later records, so look for any that still check out.
-    !(1..rest.len().saturating_sub(8)).any(|at| {
-        matches!(rest[at + 8], ADD..=BATCH) && framed(&rest[at..]).and_then(decode_all).is_some()
+    // The checksum budget keeps crafted logs linear; running out means damage.
+    let mut budget = rest.len().saturating_mul(4).saturating_add(1 << 20);
+    !(1..rest.len().saturating_sub(frame)).any(|at| {
+        if !matches!(rest[at + frame], ADD..=BATCH) {
+            return false;
+        }
+        let Some((rec, crc)) = claimed(&rest[at..], frame) else { return false };
+        let Some(left) = budget.checked_sub(rec.len()) else { return true };
+        budget = left;
+        crc32c(rec) == crc && decode_all(rec).is_some()
     })
 }
 
 /// Records and their end offsets.
 type Records = Vec<(Vec<Change>, usize)>;
 
-fn scan(b: &[u8]) -> std::result::Result<Records, &'static str> {
+fn scan(b: &[u8], frame: usize) -> std::result::Result<Records, &'static str> {
     let (mut out, mut at) = (vec![], 0);
     while at < b.len() {
-        let Some(rec) = framed(&b[at..]) else {
-            if torn(&b[at..]) {
+        let Some(rec) = framed(&b[at..], frame) else {
+            if torn(&b[at..], frame) {
                 break;
             }
             return Err("corrupt record");
         };
         let changes = decode_all(rec).ok_or("unknown record")?;
-        at += 8 + rec.len();
+        at += frame + rec.len();
         out.push((changes, at));
     }
     Ok(out)
@@ -1037,6 +1115,84 @@ mod tests {
         a.add("", 1, "zebra", None).unwrap();
         assert_eq!((a.base.gen(), a.len()), (0, 2));
         assert_eq!(find(&mut Store::open(&t.store(), false).unwrap(), "zebra"), ["zebra"]);
+    }
+
+    #[test]
+    fn a_failed_log_reset_never_overwrites_the_header() {
+        let t = Tmp::new();
+        let mut a = Store::open(&t.store(), true).unwrap();
+        a.add("", 1, "first note", None).unwrap();
+        let mut log = a.lock().unwrap();
+        let block = sidecar(&log_path(&t.store()), ".tmp");
+        std::fs::create_dir(&block).unwrap();
+        assert!(a.compact(&mut log).is_err());
+        let saved = std::fs::read(log_path(&t.store())).unwrap();
+        for _ in 0..2 {
+            assert!(a.add_locked(&mut log, "", 1, "second note", None, 0).is_err());
+            assert_eq!(std::fs::read(log_path(&t.store())).unwrap(), saved);
+        }
+        std::fs::remove_dir(&block).unwrap();
+        a.add_locked(&mut log, "", 1, "third note", None, 0).unwrap();
+        drop(log);
+        assert_eq!(find(&mut Store::open(&t.store(), false).unwrap(), "note").len(), 2);
+    }
+
+    #[test]
+    fn an_oversized_log_is_refused() {
+        let t = Tmp::new();
+        Store::open(&t.store(), true).unwrap().add("", 1, "kept", None).unwrap();
+        let log = File::options().write(true).open(log_path(&t.store())).unwrap();
+        log.set_len(MAX_LOG + 1).unwrap();
+        let e = Store::open(&t.store(), false).map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidData);
+        assert_eq!(log.metadata().unwrap().len(), MAX_LOG + 1);
+    }
+
+    #[test]
+    fn resync_work_is_bounded() {
+        // Every ninth byte claims a 64 KiB record; unbounded checksumming would take hours.
+        let mut b = vec![0xff; FRAME_V2];
+        b.extend([0, 0, 1, 0, 0, 0, 0, 0, ADD].repeat(1 << 19));
+        assert!(!torn(&b, FRAME_V2));
+    }
+
+    #[test]
+    fn a_record_embedded_in_torn_text_is_not_corruption() {
+        let inner = record(&encode(&Change::Delete(7)), FRAME);
+        let mut payload = vec![ADD; 20];
+        payload.extend_from_slice(&inner);
+        payload.extend([b'x'; 20]);
+        let outer = record(&payload, FRAME);
+        for cut in FRAME..outer.len() {
+            assert!(torn(&outer[..cut], FRAME), "{cut}");
+        }
+    }
+
+    #[test]
+    fn version_2_logs_are_still_read_and_extended() {
+        let t = Tmp::new();
+        let mut log = LOG_MAGIC_V2.to_vec();
+        log.extend([0; 8]);
+        log.extend(5u64.to_le_bytes());
+        let note = Note { id: 1, day: 1, session: String::new(), text: "old note".into(), tier: 0 };
+        log.extend(record(&encode(&Change::Add(note, None)), FRAME_V2));
+        std::fs::write(log_path(&t.store()), log).unwrap();
+        Store::open(&t.store(), false).unwrap().add("", 1, "new note", None).unwrap();
+        assert!(std::fs::read(log_path(&t.store())).unwrap().starts_with(&LOG_MAGIC_V2));
+        assert_eq!(find(&mut Store::open(&t.store(), false).unwrap(), "note").len(), 2);
+    }
+
+    #[test]
+    fn a_base_rewritten_under_the_same_identity_is_reloaded() {
+        let t = Tmp::new();
+        let mut a = Store::open(&t.store(), true).unwrap();
+        a.add("", 1, "old note", None).unwrap();
+        a.compact_now().unwrap();
+        let doc = Input { id: 9, session: "", day: 1, line: 0, text: "new note", turn: true, tier: 0 };
+        let bytes = build_owned(&[doc], a.base.gen() + 1, 10, a.base.store_id());
+        // Writing in place keeps the inode.
+        std::fs::write(t.store(), bytes).unwrap();
+        assert_eq!(find(&mut a, "note"), ["new note"]);
     }
 
     #[test]

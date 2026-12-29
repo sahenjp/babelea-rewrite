@@ -108,7 +108,7 @@ pub struct Map(Aligned);
 
 impl Map {
     pub fn new(f: &File) -> Result<Self> {
-        let len = super::map_len(f.metadata()?.len())?;
+        let len = super::heap_len(f.metadata()?.len())?;
         // Read directly into uninitialised storage to avoid a full-file zeroing pass.
         let bytes = Aligned::from_len_and_init(len, |buf| read_exact_uninit_at(f, buf, 0))?;
         Ok(Self(bytes))

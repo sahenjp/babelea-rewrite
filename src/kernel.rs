@@ -639,26 +639,25 @@ impl Acc {
                 continue;
             }
             let chunk_start = ci * CHUNK;
-            if chunk_start >= n {
-                *smask = 0;
-                continue;
-            }
-            self.dirty[ci] |= m;
+            // Adds the lanes below `n` and zeroes the rest, so no lane of `src` outlives its mask.
+            let mut span = |off: usize, size: usize| {
+                let len = size.min(n.saturating_sub(off));
+                let at = PAD + off;
+                if len > 0 {
+                    f(&mut self.v[at..at + len], &mut src.v[at..at + len], cap);
+                }
+                src.v[at + len..at + size].fill(0);
+            };
             if m == u64::MAX {
-                let len = CHUNK.min(n - chunk_start);
-                let at = PAD + chunk_start;
-                f(&mut self.v[at..at + len], &mut src.v[at..at + len], cap);
+                span(chunk_start, CHUNK);
             } else {
                 while m != 0 {
-                    let b = m.trailing_zeros() as usize;
-                    let off = chunk_start + b * BLOCK;
-                    if off < n {
-                        let len = BLOCK.min(n - off);
-                        let at = PAD + off;
-                        f(&mut self.v[at..at + len], &mut src.v[at..at + len], cap);
-                    }
+                    span(chunk_start + m.trailing_zeros() as usize * BLOCK, BLOCK);
                     m &= m - 1;
                 }
+            }
+            if chunk_start < n {
+                self.dirty[ci] |= *smask;
             }
             *smask = 0;
         }
@@ -794,6 +793,23 @@ mod tests {
         a.reset(4);
         (0..3).for_each(|_| a.accumulate(0, &[2], &[255], u16::MAX));
         assert_eq!(a.slice(0..4), [0, 0, u16::MAX, 0]);
+    }
+
+    #[test]
+    fn add_capped_leaves_nothing_behind_past_the_end() {
+        let (mut a, mut b) = (Acc::default(), Acc::default());
+        for n in [5, CHUNK + 5] {
+            a.reset(n);
+            b.reset(n);
+            let last = (n - 1) / CHUNK;
+            // Sparse and dense masks, plus a block wholly past the end.
+            b.accumulate(last, &[1, 700, 5_000], &[255; 3], 512);
+            a.add_capped(&mut b, u16::MAX);
+            assert!(b.v.iter().all(|&x| x == 0));
+            b.chunk_mut(last).fill(9);
+            a.add_capped(&mut b, u16::MAX);
+            assert!(b.v.iter().all(|&x| x == 0));
+        }
     }
 
     #[test]

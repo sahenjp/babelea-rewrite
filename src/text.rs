@@ -28,7 +28,11 @@ pub(crate) fn day_number(y: i32, m: u32, d: u32) -> i32 {
 
 /// Finds the first `YYYY-MM-DD` in a string.
 pub fn iso_day(name: &str) -> Option<i32> {
-    name.as_bytes().windows(10).find_map(|w| {
+    let bytes = name.as_bytes();
+    bytes.windows(10).enumerate().find_map(|(i, w)| {
+        if (i > 0 && bytes[i - 1].is_ascii_digit()) || bytes.get(i + 10).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
         let num = |r: std::ops::Range<usize>| -> Option<u32> {
             w[r].iter().try_fold(0, |n, b| b.is_ascii_digit().then(|| n * 10 + (b - b'0') as u32))
         };
@@ -292,6 +296,8 @@ mod tests {
         }));
         assert_eq!(iso_day("log-2026-12-25.md"), Some(20_812));
         assert_eq!((iso_day("2026-02-30"), iso_day("2026-13-01"), iso_day("日本-a")), (None, None, None));
+        assert_eq!((iso_day("12024-02-290"), iso_day("12024-02-29"), iso_day("2024-02-290")), (None, None, None));
+        assert_eq!(iso_day("12024-02-290 2024-02-29"), Some(19_782));
     }
 
     #[test]

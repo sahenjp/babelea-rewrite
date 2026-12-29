@@ -189,6 +189,7 @@ pub fn stigmergic_pack(
     let asked = extract_blackboard_symbols(query);
     let mut board: Vec<String> = anchors.to_vec();
     let mut found: Vec<PackedHit> = vec![];
+    let mut lexer = Lexer::new();
     for wave in 1..=max_waves.clamp(1, MAX_WAVES) {
         let probe = std::iter::once(query).chain(board.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
         let mut posted = vec![];
@@ -203,9 +204,8 @@ pub fn stigmergic_pack(
             let shares = |s: &String| is_structured(s) && hits.iter().any(|h| contains_symbol(&h.text, s));
             let shared = board.iter().any(shares) || asked.iter().any(shares);
             // Later waves must be connected through the blackboard, not the bare query.
-            let mut lexer = Lexer::new();
-            let related = top >= 2.0 && hits.iter().any(|h| shared_words(&mut lexer, query, &h.text) >= 2);
-            if !(shared || wave == 1 && related) {
+            let related = wave == 1 && top >= 2.0 && hits.iter().any(|h| shared_words(&mut lexer, query, &h.text) >= 2);
+            if !(shared || related) {
                 continue;
             }
             (awake[i], woke) = (true, true);
@@ -227,19 +227,59 @@ pub fn stigmergic_pack(
     }
     found.sort_by(|a, b| a.wave.cmp(&b.wave).then(b.hit.score.total_cmp(&a.hit.score)));
     let mut seen = HashSet::new();
+    let mut used_tokens = 0u32;
+    let mut exact = true;
     for f in found {
         if !seen.insert(f.hit.text.clone()) {
             continue;
         }
-        let sep = if out.intrinsic_premise.is_empty() { "" } else { "\n" };
-        let next = format!("{}{sep}{}", out.intrinsic_premise, f.hit.text);
-        let (n, used) = fit_tokens(next.as_bytes(), budget_tokens);
-        if n == next.len() {
-            out.intrinsic_premise = next;
-            out.total_tokens = used;
+        let (line_len, line_tokens) = fit_tokens(f.hit.text.as_bytes(), budget_tokens);
+        if line_len != f.hit.text.len() {
+            continue;
+        }
+        if out.intrinsic_premise.is_empty() {
+            out.intrinsic_premise.push_str(&f.hit.text);
+            used_tokens = line_tokens;
             out.hits.push(f);
+            exact = true;
+            continue;
+        }
+        // Account for '\n' conservatively; check exact tokenization near budget.
+        let est = used_tokens.saturating_add(1).saturating_add(line_tokens);
+        if est.saturating_add(2) <= budget_tokens {
+            out.intrinsic_premise.push('\n');
+            out.intrinsic_premise.push_str(&f.hit.text);
+            used_tokens = est;
+            out.hits.push(f);
+            exact = false;
+        } else {
+            let next = format!("{}\n{}", out.intrinsic_premise, f.hit.text);
+            let (n, used) = fit_tokens(next.as_bytes(), budget_tokens);
+            if n == next.len() {
+                out.intrinsic_premise = next;
+                used_tokens = used;
+                out.hits.push(f);
+                exact = true;
+            }
         }
     }
+    if !exact {
+        let (n, used) = fit_tokens(out.intrinsic_premise.as_bytes(), budget_tokens);
+        if n == out.intrinsic_premise.len() {
+            used_tokens = used;
+        } else {
+            while !out.hits.is_empty() {
+                out.hits.pop();
+                out.intrinsic_premise = out.hits.iter().map(|h| h.hit.text.as_str()).collect::<Vec<_>>().join("\n");
+                let (n, used) = fit_tokens(out.intrinsic_premise.as_bytes(), budget_tokens);
+                if n == out.intrinsic_premise.len() {
+                    used_tokens = used;
+                    break;
+                }
+            }
+        }
+    }
+    out.total_tokens = used_tokens;
     out.passthrough = out.hits.is_empty() || out.total_tokens == 0;
     out
 }
@@ -542,5 +582,21 @@ mod tests {
         let shards: [&dyn ShardSource; 1] = [&a];
         let r = stigmergic_pack(&shards, "checkout card payments", &[], 0, 3, 5);
         assert!(r.passthrough && r.total_tokens == 0 && r.hits.is_empty());
+    }
+
+    #[test]
+    fn incremental_packing_reports_exact_tokens_within_budget() {
+        let records = (0..40)
+            .map(|i| ShardRecord { id: i, text: format!("checkout service handles card payment item_{i} via api_v2") })
+            .collect();
+        let s = ShardEntry { name: "api".into(), domain: "d".into(), records };
+        let shards: [&dyn ShardSource; 1] = [&s];
+        for budget in [15, 60, 120, 400] {
+            let r = stigmergic_pack(&shards, "checkout service api_v2", &[], budget, 40, 2);
+            let (n, exact) = fit_tokens(r.intrinsic_premise.as_bytes(), budget);
+            assert_eq!(n, r.intrinsic_premise.len(), "budget {budget}");
+            assert_eq!(r.total_tokens, exact, "budget {budget}");
+            assert!(r.total_tokens <= budget);
+        }
     }
 }

@@ -253,7 +253,8 @@ fn relative(anchor: Date, delta: i32, period: Period) -> Option<Date> {
         Period::Week => anchor.add_days(delta.checked_mul(7)?.checked_sub(anchor.ordinal() % 7)?),
         Period::Month => Date::new(anchor.year, anchor.month, 1)?.add_months(delta),
         Period::Year => Date::new(anchor.year.checked_add(delta)?, 1, 1),
-        Period::Season => unreachable!(),
+        // Season ranges resolve through `season()`; there is no linear offset.
+        Period::Season => None,
     }
 }
 

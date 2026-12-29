@@ -96,8 +96,28 @@ fn silent(result: Result<Json>) -> Result<Reply> {
     Ok((None, result?))
 }
 
+/// Matches the store's maximum session name length.
+const MAX_ID_BYTES: usize = 256;
+
+/// Ids reach sidecars and pack text, so they stay bounded and control-free.
+fn check_id<'a>(key: &str, id: &'a str) -> Result<&'a str> {
+    if id.is_empty() || id.len() > MAX_ID_BYTES || id.chars().any(char::is_control) {
+        return Err(bad(format!("invalid {key}")));
+    }
+    Ok(id)
+}
+
+/// Optional session ids may be empty (preserving `--session ""`), but never
+/// oversized or control-bearing.
+fn check_optional_id<'a>(key: &str, id: &'a str) -> Result<&'a str> {
+    if id.len() > MAX_ID_BYTES || id.chars().any(char::is_control) {
+        return Err(bad(format!("invalid {key}")));
+    }
+    Ok(id)
+}
+
 fn session_id<'a>(a: &Args<'a>) -> Result<&'a str> {
-    Ok(a.string("session_id")?.unwrap_or("default"))
+    check_optional_id("session_id", a.string("session_id")?.unwrap_or("default"))
 }
 
 impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
@@ -276,8 +296,8 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
     fn tool_memory_append(&mut self, a: &Args) -> Result<Json> {
         let body = a.need("text")?;
         let turn = MemoryTurn {
-            session: a.need("session_id")?.into(),
-            turn_id: a.need("turn_id")?.into(),
+            session: check_id("session_id", a.need("session_id")?)?.into(),
+            turn_id: check_id("turn_id", a.need("turn_id")?)?.into(),
             text: body.into(),
             day: a.day("day")?,
             speaker: text::split_speaker(body).0.map(str::to_owned),
@@ -349,5 +369,56 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
             "missing"=>array(coverage.missing), "explained_bits"=>number(coverage.explained_bits),
             "total_bits"=>number(coverage.total_bits)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineConfig;
+    use crate::store::Store;
+
+    fn engine() -> BabeleaEngine<Memory> {
+        let dir = std::env::temp_dir().join(format!("bab-dispatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        BabeleaEngine::new(
+            Memory::new(Store::open(&dir.join("main"), true).unwrap(), vec![]),
+            EngineConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn append(e: &mut BabeleaEngine<Memory>, session: &str, turn: &str) -> Result<(String, Json)> {
+        e.call(
+            "babelea_memory_append",
+            &obj! {"session_id"=>session, "turn_id"=>turn, "text"=>"The Orion gateway is in Tokyo."},
+        )
+    }
+
+    #[test]
+    fn ids_with_control_characters_are_rejected() {
+        let long = "x".repeat(MAX_ID_BYTES + 1);
+        for bad in ["s\nleak", "s\rx", "s\u{0}", "s\u{7}", "", long.as_str()] {
+            assert!(check_id("session_id", bad).is_err(), "{bad:?}");
+        }
+        let full = "x".repeat(MAX_ID_BYTES);
+        for good in ["s", "turn-42", "セッション", full.as_str()] {
+            assert!(check_id("session_id", good).is_ok(), "{good:?}");
+        }
+        assert!(check_optional_id("session_id", "").is_ok());
+        assert!(check_optional_id("session_id", &long).is_err());
+        assert!(check_optional_id("session_id", "s\nleak").is_err());
+    }
+
+    #[test]
+    fn memory_append_validates_ids_at_the_boundary() {
+        let mut e = engine();
+        assert!(append(&mut e, "s\nleak", "t").is_err());
+        assert!(append(&mut e, "s", "t\u{0}").is_err());
+        let long = "x".repeat(MAX_ID_BYTES + 1);
+        assert!(append(&mut e, &long, "t").is_err());
+        let ok_200 = "x".repeat(200);
+        assert!(append(&mut e, &ok_200, "t").is_ok());
+        assert!(append(&mut e, "s", "t").is_ok());
     }
 }

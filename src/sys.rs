@@ -36,6 +36,27 @@ fn map_len(len: u64) -> Result<usize> {
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "file too large to map"))
 }
 
+/// Largest file copied to the heap where it cannot be mapped.
+#[cfg(any(test, windows, all(unix, not(target_pointer_width = "64"))))]
+const MAX_HEAP_MAP: u64 = 1 << 30;
+
+/// Checks that a file of `len` bytes may be copied to the heap.
+#[cfg(any(test, windows, all(unix, not(target_pointer_width = "64"))))]
+fn heap_len(len: u64) -> Result<usize> {
+    if len > MAX_HEAP_MAP {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file too large to load"));
+    }
+    map_len(len)
+}
+
+/// Returns an empty vector holding `n` words, or an error instead of aborting.
+#[cfg(any(test, windows, all(unix, not(target_pointer_width = "64"))))]
+fn try_words(n: usize) -> Result<Vec<u64>> {
+    let mut words = Vec::new();
+    words.try_reserve_exact(n).map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+    Ok(words)
+}
+
 /// Returns the modification time in Unix seconds, rounded down; 0 if unknown.
 pub fn file_mtime_secs(meta: &std::fs::Metadata) -> i64 {
     let Ok(time) = meta.modified() else { return 0 };
@@ -66,8 +87,10 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    // `create_new` never follows a planted link or keeps a stale file's permissions.
+    let _ = std::fs::remove_file(&tmp);
     let write = || {
-        let mut f = private_options().write(true).create(true).truncate(true).open(&tmp)?;
+        let mut f = private_options().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         // Windows cannot rename a file that is still open without delete sharing.
@@ -96,7 +119,7 @@ impl Aligned {
     #[cfg(windows)]
     pub(crate) fn from_len_and_init(len: usize, f: impl FnOnce(&mut [std::mem::MaybeUninit<u8>]) -> Result<()>) -> Result<Self> {
         let word_len = len.div_ceil(8);
-        let mut words: Vec<u64> = Vec::with_capacity(word_len);
+        let mut words = try_words(word_len)?;
         // SAFETY: `words` owns `word_len * 8 >= len` writable bytes; tail bytes are zeroed below.
         unsafe {
             let base = words.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>();
@@ -110,9 +133,12 @@ impl Aligned {
         Ok(Self { words, len })
     }
 
-    #[cfg(all(unix, not(target_pointer_width = "64")))]
-    fn zeroed(len: usize) -> Self {
-        Self { words: vec![0; len.div_ceil(8)], len }
+    #[cfg(any(test, all(unix, not(target_pointer_width = "64"))))]
+    fn zeroed(len: usize) -> Result<Self> {
+        let n = len.div_ceil(8);
+        let mut words = try_words(n)?;
+        words.resize(n, 0);
+        Ok(Self { words, len })
     }
 
     #[cfg(all(unix, not(target_pointer_width = "64")))]
@@ -469,6 +495,34 @@ mod tests {
     fn narrow_targets_use_utc_days() {
         assert_eq!(local_day(1_798_113_600), 20_811);
         assert_eq!(local_day(-1), -1);
+    }
+
+    #[test]
+    fn heap_copies_are_capped() {
+        assert_eq!(heap_len(8).unwrap(), 8);
+        assert!(heap_len(MAX_HEAP_MAP + 1).is_err() && heap_len(u64::MAX).is_err());
+        assert!(Aligned::zeroed(usize::MAX).is_err());
+        assert_eq!(&Aligned::zeroed(3).unwrap()[..], [0; 3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_file_never_follows_a_planted_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bab-sys-link-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (path, victim) = (dir.join("f"), dir.join("victim"));
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("f.tmp")).unwrap();
+        replace_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        // A stale temporary file must not lend the target its mode.
+        std::fs::write(dir.join("f.tmp"), b"stale").unwrap();
+        std::fs::set_permissions(dir.join("f.tmp"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        replace_file(&path, b"newer").unwrap();
+        assert_eq!(std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

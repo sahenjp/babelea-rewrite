@@ -68,7 +68,7 @@ pub struct Map(super::Aligned);
 #[cfg(not(target_pointer_width = "64"))]
 impl Map {
     pub fn new(f: &File) -> Result<Self> {
-        let mut data = super::Aligned::zeroed(super::map_len(f.metadata()?.len())?);
+        let mut data = super::Aligned::zeroed(super::heap_len(f.metadata()?.len())?)?;
         f.read_exact_at(data.as_mut_slice(), 0)?;
         Ok(Self(data))
     }

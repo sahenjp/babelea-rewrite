@@ -55,9 +55,21 @@ bab - token-budget memory for LLM agents
 
 /// Files larger than this are data, not notes or source code.
 const MAX_FILE: u64 = 8 << 20;
+/// Largest text read from a file or pipe; bigger input fails instead of OOMing.
+const MAX_INPUT: usize = 64 << 20;
 
 fn usage(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, msg.into())
+}
+
+/// Reads text refusing input past the cap, so a stray pipe cannot exhaust memory.
+fn read_input(r: impl Read) -> Result<String> {
+    let mut body = String::new();
+    r.take(MAX_INPUT as u64 + 1).read_to_string(&mut body)?;
+    if body.len() > MAX_INPUT {
+        return Err(usage("input over 64 MiB"));
+    }
+    Ok(body)
 }
 
 /// Positional arguments and `--name value` options.
@@ -253,7 +265,7 @@ fn run() -> Result<()> {
             let mut body = a.at(1, "text")?.to_string();
             if body == "-" {
                 body.clear();
-                std::io::stdin().read_to_string(&mut body)?;
+                body = read_input(std::io::stdin())?;
             }
             let replace = a.number("replace")?;
             let mut store = a.memory(true)?.main;
@@ -269,12 +281,12 @@ fn run() -> Result<()> {
             let a = Args::parse(argv, &["wal"])?;
             a.max(2)?;
             let source = a.at(1, "file")?;
-            let mut lines = String::new();
-            if source == "-" {
-                std::io::stdin().read_to_string(&mut lines)?;
+            let lines = if source == "-" {
+                read_input(std::io::stdin())?
             } else {
-                lines = std::fs::read_to_string(source).map_err(|e| Error::new(e.kind(), format!("{source}: {e}")))?;
-            }
+                let file = std::fs::File::open(source).map_err(|e| Error::new(e.kind(), format!("{source}: {e}")))?;
+                read_input(file)?
+            };
             let rows = parse_notes(&lines)?;
             a.memory(true)?.main.add_many(&rows)?;
             say!("{} notes", rows.len());
@@ -309,8 +321,7 @@ fn run() -> Result<()> {
         "hook" => {
             let a = Args::parse(argv, &["budget", "mount", "wal"])?;
             a.max(1)?;
-            let mut raw = String::new();
-            std::io::stdin().read_to_string(&mut raw)?;
+            let raw = read_input(std::io::stdin())?;
             let event = Json::parse(&raw).ok_or_else(|| usage("stdin is not a JSON hook event"))?;
             if let Some(out) = hook::handle(&mut a.memory(true)?, &event, a.number("budget")?.unwrap_or(256))? {
                 say!("{out}");

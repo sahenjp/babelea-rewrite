@@ -22,7 +22,7 @@ pub(super) struct Workspace {
     pub evidence: Vec<Evidence>,
     visited: Vec<usize>,
     exact_weight: Vec<f32>,
-    positions: Vec<u16>,
+    positions: Vec<u32>,
     coherence: Vec<f32>,
     base: Vec<f32>,
 }
@@ -32,7 +32,7 @@ impl Workspace {
         self.evidence.push(Evidence::default());
         self.visited.push(0);
         self.exact_weight.push(0.0);
-        self.positions.push(u16::MAX);
+        self.positions.push(u32::MAX);
         self.coherence.push(0.0);
         self.base.push(0.0);
     }
@@ -46,7 +46,7 @@ impl Workspace {
         reset_vec(&mut self.evidence, turns, Evidence::default());
         reset_vec(&mut self.visited, turns, 0);
         reset_vec(&mut self.exact_weight, turns, 0.0);
-        reset_vec(&mut self.positions, turns, u16::MAX);
+        reset_vec(&mut self.positions, turns, u32::MAX);
         reset_vec(&mut self.coherence, turns, 0.0);
         reset_vec(&mut self.base, turns, 0.0);
     }
@@ -209,9 +209,9 @@ fn score_direct(engine: &ChronoStateEngine, atoms: &[Atom], eligible: &[bool], w
             item.score += exact;
             item.exact_score += exact;
             exact_weight[id] += atom.weight;
-            if hit.position != u16::MAX {
+            if hit.position != u32::MAX {
                 let previous = positions[id];
-                if previous != u16::MAX {
+                if previous != u32::MAX {
                     let bonus = match hit.position.abs_diff(previous) {
                         0 => 0.0,
                         1..=26 => 0.28,
@@ -289,7 +289,8 @@ fn bridge_atoms(
             let stride = terms.len().div_ceil(neighborhood_limit).max(1);
             for &term in terms.iter().step_by(stride) {
                 let hits = &engine.postings[&term];
-                if hits.hits.len() < 2 || hits.sessions > max_df {
+                // Interleaved ingest inflates run counts, so bound by distinct sessions.
+                if hits.hits.len() < 2 || frequency(engine, hits) > max_df {
                     continue;
                 }
                 let (mass, last_seed) = accrued.entry(term).or_default();
@@ -377,7 +378,7 @@ fn associative_atoms(engine: &ChronoStateEngine, query: &[Atom], eligible: &[boo
                 continue;
             }
             let postings = &engine.postings[&term];
-            if postings.sessions < 2 {
+            if frequency(engine, postings) < 2 {
                 continue;
             }
             let pmi = ((count as f32 + 0.5) * docs
@@ -647,5 +648,24 @@ pub(super) fn score(
         personal,
         assistant_recall,
         temporal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_ingest_counts_distinct_sessions() {
+        let mut engine = ChronoStateEngine::new();
+        for i in 0..10 {
+            engine.append_turn(Turn::new(format!("a{i}"), "alpha", "user", "shared common drill token", None));
+            engine.append_turn(Turn::new(format!("b{i}"), "beta", "user", "unrelated filler common words", None));
+        }
+        let postings = engine.postings.values().max_by_key(|postings| postings.hits.len()).unwrap();
+        assert!(postings.hits.len() >= 20, "{}", postings.hits.len());
+        assert_eq!(frequency(&engine, postings), 2);
+        // Run counting alone sees every alternation as a new session.
+        assert!(postings.sessions > 2, "{}", postings.sessions);
     }
 }

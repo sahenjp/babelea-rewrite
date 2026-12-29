@@ -499,7 +499,8 @@ pub struct DateSpan {
 }
 
 fn digits_at(b: &[u8], at: usize) -> (u32, usize) {
-    let n = b[at.min(b.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let at = at.min(b.len());
+    let n = b[at..].iter().take_while(|c| c.is_ascii_digit()).count();
     let v = b[at..at + n].iter().fold(0u32, |v, c| v.saturating_mul(10).saturating_add((c - b'0') as u32));
     (v, n)
 }
@@ -778,7 +779,9 @@ pub fn resolve_validity(text: &str, today: i32) -> (Validity, String) {
     let low = text.to_ascii_lowercase();
     for (i, w) in low.as_bytes().windows(4).enumerate() {
         let before = &low.as_bytes()[..i];
-        let cued = [&b"in "[..], b"since ", b"until ", b"from ", b"to "].iter().any(|p| before.ends_with(p));
+        let cued = [&b"in "[..], b"since ", b"until ", b"from ", b"to "].iter().any(|p| {
+            before.strip_suffix(*p).is_some_and(|head| head.last().is_none_or(|c| !c.is_ascii_alphanumeric()))
+        });
         let lone = low.as_bytes().get(i + 4).is_none_or(|c| !c.is_ascii_alphanumeric() && !b"-/".contains(c));
         if cued && lone && w.iter().all(u8::is_ascii_digit) && !dates.iter().any(|d| d.start <= i && i < d.end) {
             if let Some((first, last)) = year_at(&low, i).filter(|y| (1900..=2200).contains(y)).and_then(year_span) {
@@ -1363,7 +1366,7 @@ fn import_targets(raw: &str, code: &str, lang: Lang, go_block: bool) -> Vec<Stri
             let body = ["pub(crate) ", "pub(super) ", "pub "].iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s);
             let mut out = Vec::new();
             if let Some(tree) = body.strip_prefix("use ") {
-                use_paths("", tree, &mut out);
+                use_paths("", tree, 0, &mut out);
             }
             out
         }
@@ -1385,21 +1388,21 @@ fn import_targets(raw: &str, code: &str, lang: Lang, go_block: bool) -> Vec<Stri
 }
 
 /// Expands `a::{b, c::{d, self}}` into full paths.
-fn use_paths(prefix: &str, tree: &str, out: &mut Vec<String>) {
-    let mut depth = 0i32;
+fn use_paths(prefix: &str, tree: &str, depth: usize, out: &mut Vec<String>) {
+    let mut brace_depth = 0i32;
     let mut start = 0;
     for (i, c) in tree.char_indices().chain([(tree.len(), ',')]) {
         match c {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            ',' if depth == 0 => {
+            '{' => brace_depth += 1,
+            '}' => brace_depth -= 1,
+            ',' if brace_depth == 0 => {
                 let item = tree[start..i].trim();
                 start = i + 1;
                 if let Some((head, rest)) = item.split_once('{') {
                     let inner = rest.rsplit_once('}').map_or(rest, |x| x.0);
-                    // Source nesting is shallow; the cap bounds hostile input.
-                    if prefix.len() < 512 {
-                        use_paths(&format!("{prefix}{}", head.trim()), inner, out);
+                    // Bound both nesting depth (empty prefixes) and accumulated prefix length.
+                    if depth < 32 && prefix.len() < 512 {
+                        use_paths(&format!("{prefix}{}", head.trim()), inner, depth + 1, out);
                     }
                 } else if item == "self" {
                     out.push(prefix.trim_end_matches("::").to_string());
@@ -1429,22 +1432,23 @@ pub fn atomize_code(path: &str, src: &str) -> Vec<CodeFact> {
         opened: bool,
     }
     let mut out: Vec<CodeFact> = Vec::new();
+    let mut seen_calls: HashSet<(String, String)> = HashSet::new();
     let mut scopes: Vec<Scope> = Vec::new();
     let mut doc = String::new();
     let (mut depth, mut in_doc_block, mut go_imports) = (0usize, false, false);
     let mut state = LexState::default();
     let mut py_doc_for: Option<usize> = None;
-    let push = |out: &mut Vec<CodeFact>, kind, symbol: String, target: String, signature: &str, doc: &str, line: u32| {
+    let mut push = |out: &mut Vec<CodeFact>, kind, symbol: String, target: String, signature: &str, doc: &str, line: u32| {
+        if kind == CodeKind::Call && !seen_calls.insert((symbol.clone(), target.clone())) {
+            return;
+        }
         let text = match kind {
             CodeKind::Call => format!("`{symbol}` calls `{target}` in {path}."),
             CodeKind::Import => format!("{path} imports `{target}`."),
             _ if doc.is_empty() => format!("`{symbol}` is defined in {path}: {signature}"),
             _ => format!("`{symbol}` is defined in {path}: {signature} — {doc}"),
         };
-        let seen = kind == CodeKind::Call && out.iter().any(|f| f.kind == kind && f.symbol == symbol && f.target == target);
-        if !seen {
-            out.push(CodeFact { kind, symbol, target, signature: signature.into(), doc: doc.into(), line, text });
-        }
+        out.push(CodeFact { kind, symbol, target, signature: signature.into(), doc: doc.into(), line, text });
     };
     let lines: Vec<&str> = src.lines().collect();
     let mut n = 0;
@@ -1663,7 +1667,6 @@ pub fn registrable_domain(url: &str) -> Option<String> {
 }
 
 struct Witness {
-    id: FactId,
     domain: String,
     simhash: u64,
 }
@@ -2489,11 +2492,16 @@ impl FactStore {
                 let n = per_domain.entry(domain).or_default();
                 *n += 1;
                 (*n <= MAX_WITNESSES_PER_DOMAIN)
-                    .then(|| Witness { id: f.id, domain: domain.to_string(), simhash: f.doc_simhash })
+                    .then(|| Witness { domain: domain.to_string(), simhash: f.doc_simhash })
             })
             .collect();
         if witnesses.len() >= k && independent_clique(&witnesses, k, self.config.simhash_min_hamming) {
-            self.promoted.extend(witnesses.iter().map(|w| w.id));
+            self.promoted.extend(
+                ids.iter()
+                    .copied()
+                    .filter(|id| !self.tombstones.contains(id))
+                    .filter(|id| self.facts.get(id).is_some_and(|f| f.trust_tier == TrustTier::L0Staging)),
+            );
         }
     }
 
@@ -2514,7 +2522,10 @@ impl FactStore {
             let mut found = 0;
             for &(b, tb) in members.iter().rev() {
                 if ta < tb {
-                    if self.conflicts(a, b) && evaluate_biba_write(ta, tb) == BibaResolution::DisputedByFork {
+                    if self.conflicts(a, b)
+                        && evaluate_biba_write(ta, tb) == BibaResolution::DisputedByFork
+                        && !should_supersede_fact(b, a, same_day)
+                    {
                         disputes.push((b.id, a.id));
                     }
                 } else if ta == tb
@@ -2555,8 +2566,10 @@ impl FactStore {
             self.supersedes.entry(new).or_default().insert(old);
         }
         for (protected, challenger) in disputes {
-            self.disputed_by.entry(protected).or_default().insert(challenger);
-            self.challengers.insert(challenger);
+            if !retired.contains(&challenger) {
+                self.disputed_by.entry(protected).or_default().insert(challenger);
+                self.challengers.insert(challenger);
+            }
         }
     }
 
@@ -2860,6 +2873,9 @@ impl FactStore {
         near.extend(peers.into_iter().flatten());
         let mut best: f64 = 0.0;
         for other in near.iter().filter_map(|id| self.facts.get(id)) {
+            if self.superseded_by.contains_key(&other.id) {
+                continue;
+            }
             let theirs: BTreeSet<String> = tokens(&other.normalized).into_iter().collect();
             let union = words.union(&theirs).count().max(1);
             let overlap = words.intersection(&theirs).count() as f64 / union as f64;
@@ -2957,7 +2973,8 @@ impl FactStore {
             let day = |k: &str| num(k).and_then(|n| n.parse::<i32>().ok());
             let id: FactId = num("id")?.parse().ok().filter(|id| id & DERIVED_BIT == 0)?;
             let text = s("text")?;
-            let mut f = Fact::statement(id, &text, &s("pack")?, day("recorded")?, TrustTier::from_str(&s("tier")?)?);
+            let clean = normalize_text(&text);
+            let mut f = Fact::unparsed(id, &text, &clean, &s("pack")?, day("recorded")?, TrustTier::from_str(&s("tier")?)?);
             f.title = s("title").unwrap_or_default();
             if s("kind").as_deref() == Some("code") {
                 f.kind = FactKind::CodeSymbol;
@@ -3147,7 +3164,12 @@ mod tests {
                         assert!(s.superseded_by(1).is_none(), "{old:?} {new:?}");
                         if new > TrustTier::ColdArchive && old > TrustTier::ColdArchive {
                             assert_eq!(out.resolution, BibaResolution::DisputedByFork);
-                            assert_eq!(s.disputed_by(1), [2]);
+                            if dates.0 <= dates.1 {
+                                assert_eq!(s.disputed_by(1), [2]);
+                            } else {
+                                assert!(s.disputed_by(1).is_empty() && !s.is_challenger(2), "{old:?} {new:?}");
+                                assert_eq!(s.superseded_by(2), Some(1), "{old:?} {new:?}");
+                            }
                         }
                     }
                 }
@@ -3162,8 +3184,17 @@ mod tests {
             (2, "Alice lives in Kobe since 2021.", TrustTier::L0Staging),
             (3, "Alice lives in Osaka since 2022.", TrustTier::L2Verified),
         ]);
-        assert_eq!(s.superseded_by(1), Some(3));
+        assert_eq!(s.superseded_by(1), Some(2));
         assert_eq!(s.superseded_by(2), Some(3));
+        assert!(s.disputed_by(3).is_empty() && !s.is_challenger(1) && !s.is_challenger(2));
+
+        let forked = store(&[
+            (1, "Alice lives in Tokyo since 2020.", TrustTier::L0Staging),
+            (2, "Alice lives in Kobe since 2023.", TrustTier::L0Staging),
+            (3, "Alice lives in Osaka since 2022.", TrustTier::L2Verified),
+        ]);
+        assert_eq!(forked.superseded_by(1), Some(3));
+        assert!(forked.is_challenger(2));
     }
 
     #[test]
@@ -3617,5 +3648,79 @@ mod tests {
         assert!(!s.to_json().to_string().contains("secret"));
         assert!(!String::from_utf8_lossy(&s.to_binary(1, 0)).contains("secret"));
         assert!(s.is_live(2) && !s.purge(9));
+    }
+
+    #[test]
+    fn nested_use_paths_are_bounded() {
+        let deep = format!("use {}{}{}foo{};", "{".repeat(500), "", "", "}".repeat(500));
+        let _ = atomize_code("deep.rs", &deep);
+        let rs = atomize_code("ok.rs", "use a::{b, c::{d, self}};");
+        assert!(rs.iter().any(|f| f.kind == CodeKind::Import && f.target == "a::b"));
+        assert!(rs.iter().any(|f| f.kind == CodeKind::Import && f.target == "a::c::d"));
+        assert!(rs.iter().any(|f| f.kind == CodeKind::Import && f.target == "a::c"));
+    }
+
+    #[test]
+    fn superseded_lower_tier_fact_is_not_a_challenger() {
+        let s = store(&[
+            (1, "Alice lives in Paris since 2019.", L0),
+            (2, "Alice lives in Tokyo since 2020.", L0),
+            (3, "Alice lives in Osaka since 2022.", L2),
+        ]);
+        assert!(s.is_live(3));
+        assert!(s.disputed_by(3).is_empty(), "{:?}", s.disputed_by(3));
+        assert!(!s.is_challenger(1) && !s.is_challenger(2));
+        assert_eq!(s.superseded_by(1), Some(2));
+        assert_eq!(s.superseded_by(2), Some(3));
+    }
+
+    #[test]
+    fn bare_year_requires_word_boundary() {
+        for text in ["login 2024", "into 2024", "domain 2024", "builtin 2024", "auto 2024"] {
+            assert_eq!(resolve_validity(text, DAY).0, Validity::default(), "{text}");
+        }
+        for text in ["in 2024", "born in 2024", "moved to 2024", "(to 2024)"] {
+            assert_eq!(resolve_validity(text, DAY).0.from, day_from_civil(2024, 1, 1), "{text}");
+        }
+    }
+
+    #[test]
+    fn evaluate_surprise_skips_superseded_facts() {
+        let s = store(&[
+            (1, "Alice lives in Tokyo since 2020.", L2),
+            (2, "Alice lives in Osaka since 2022.", L2),
+        ]);
+        assert_eq!(s.superseded_by(1), Some(2));
+        let decision = s.evaluate_surprise(&fact(9, "Alice lives in Tokyo since 2020.", L0), 0.9);
+        assert_ne!(decision, GateDecision::SkipNearDuplicate);
+    }
+
+    #[test]
+    fn corroboration_promotes_all_l0_staging_for_claim() {
+        let docs = [
+            "The observatory reported a new comet on Tuesday after weeks of careful tracking by staff.",
+            "Astronomy club members gathered to celebrate; food, music and a telescope raffle followed.",
+            "Orbital calculations suggest the visitor returns in seventy years, according to our analysts.",
+            "Regional newspapers printed evening editions featuring maps of the visible night sky arc.",
+            "Local photographers shared long-exposure frames taken from mountain overlooks before dawn.",
+            "Weather bureaus confirmed clear visibility across coastal plains through the coming weekend.",
+        ];
+        let mut s = FactStore::default();
+        for (i, doc) in docs.iter().enumerate() {
+            let f = fact(i as FactId + 1, "Comet Ito is visible.", L0).with_source("https://same.example.com/a", doc);
+            s.apply_write(f);
+        }
+        s.apply_write(fact(10, "Comet Ito is visible.", L0).with_source("https://second.org/x", docs[0]));
+        s.apply_write(fact(11, "Comet Ito is visible.", L0).with_source("https://third.net/y", docs[2]));
+        s.apply_write(fact(12, "Comet Ito is visible.", L0));
+        for id in [1, 2, 3, 4, 5, 6, 10, 11, 12] {
+            assert_eq!(s.effective_tier(id), Some(TrustTier::L1Corroborated), "id={id}");
+        }
+    }
+
+    #[test]
+    fn digits_at_past_end_does_not_panic() {
+        assert_eq!(digits_at(b"123", 10), (0, 0));
+        assert_eq!(digits_at(b"123", 3), (0, 0));
     }
 }

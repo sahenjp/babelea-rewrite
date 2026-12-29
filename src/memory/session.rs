@@ -7,6 +7,14 @@ type FactKey = (String, u64);
 
 const MAX_TRACKED_SESSIONS: usize = 256;
 const MAX_SEEN_PER_SESSION: usize = 4096;
+/// Cap on identifiers returned by a single `observe`, so a dense stream cannot
+/// inflate one response.
+const MAX_NEW_IDENTIFIERS: usize = 64;
+/// Sidecar caps; hostile or oversized ledgers are rejected wholesale.
+const MAX_SIDECAR_PREFIX_BYTES: usize = 1 << 20;
+const MAX_SIDECAR_ENTRIES: usize = 1 << 16;
+const MAX_SIDECAR_EXCERPTS: usize = 1 << 18;
+const MAX_SIDECAR_KEY_BYTES: usize = 256;
 
 /// One scored fact candidate presented to [`SessionPacker::pack_turn`].
 #[derive(Clone, Debug, PartialEq)]
@@ -251,6 +259,36 @@ impl KvLedger {
         self.resident_order.retain(|r| r != key);
     }
 
+    /// Truncates the frozen prefix to whole lines that still fit `budget`.
+    ///
+    /// Pinned key lists describe which facts were resident; they only order later
+    /// emissions, so they are left untouched when bytes are dropped.
+    fn refit_prefix(&mut self, budget: u32) {
+        if self.pinned_prefix_tokens <= budget {
+            return;
+        }
+        let text = self.pinned_prefix_text();
+        let mut kept = String::new();
+        let mut tokens = 0;
+        for line in text.lines() {
+            let previous = kept.len();
+            if !kept.is_empty() {
+                kept.push('\n');
+            }
+            kept.push_str(line);
+            let (cut, fitted) = fit_tokens(kept.as_bytes(), budget);
+            if cut == kept.len() && fitted <= budget {
+                tokens = fitted;
+            } else {
+                kept.truncate(previous);
+                // Stop at the first line that exceeds budget to preserve a true prefix.
+                break;
+            }
+        }
+        self.pinned_prefix_bytes = kept.into_bytes();
+        self.pinned_prefix_tokens = tokens;
+    }
+
     fn resident_prefix_text(&self, budget: u32) -> (String, u32, HashSet<FactKey>) {
         let mut buf = String::new();
         let mut rendered = HashSet::new();
@@ -325,6 +363,21 @@ impl SessionPacker {
                     .collect(),
             )
         };
+        let mut versions: Vec<(&str, u64, u32)> = self
+            .ledger
+            .fact_version_serials
+            .iter()
+            .map(|((src, id), &version)| (src.as_str(), *id, version))
+            .collect();
+        versions.sort_unstable();
+        let versions = Json::Arr(
+            versions
+                .iter()
+                .map(|&(src, id, version)| {
+                    Json::Arr(vec![src.into(), id.to_string().into(), version.to_string().into()])
+                })
+                .collect(),
+        );
         crate::obj! {
             "prefix" => self.ledger.pinned_prefix_text(),
             "pinned" => encode_ids(&self.ledger.pinned_fact_ids),
@@ -333,44 +386,93 @@ impl SessionPacker {
             "emitted_keys" => encode_keys(&all_keys),
             "excerpts" => excerpts,
             "excerpt_keys" => excerpt_keys,
+            "versions" => versions,
             "turn" => self.ledger.turn_count as u64
         }
     }
 
+    /// Restores a sidecar ledger, rejecting oversized or malformed input.
     pub(crate) fn restore(j: &crate::json::Json) -> Option<Self> {
         use crate::json::Json;
+        let list = |key: &str, cap: usize| -> Option<&[Json]> {
+            let rows = j.get(key)?.arr()?;
+            (rows.len() <= cap).then_some(rows)
+        };
+        let ids = |key: &str| -> Option<Vec<u64>> {
+            list(key, MAX_SIDECAR_ENTRIES)?.iter().map(Json::parse_fact_id).collect()
+        };
+        let keys = |key: &str| -> Option<Vec<FactKey>> {
+            let mut out = Vec::new();
+            for row in list(key, MAX_SIDECAR_ENTRIES)? {
+                let row = row.arr().filter(|r| r.len() == 2)?;
+                let source = row[0].str()?;
+                if source.len() > MAX_SIDECAR_KEY_BYTES {
+                    return None;
+                }
+                out.push((source.to_string(), row[1].parse_fact_id()?));
+            }
+            Some(out)
+        };
+        let pairs = |key: &str| -> Option<Vec<(FactKey, u64)>> {
+            let mut out = Vec::new();
+            for row in list(key, MAX_SIDECAR_ENTRIES)? {
+                let row = row.arr().filter(|r| r.len() == 3)?;
+                let source = row[0].str()?;
+                if source.len() > MAX_SIDECAR_KEY_BYTES {
+                    return None;
+                }
+                out.push(((source.to_string(), row[1].parse_fact_id()?), row[2].parse_fact_id()?));
+            }
+            Some(out)
+        };
+
+        let prefix = j.get("prefix")?.str()?;
+        if prefix.len() > MAX_SIDECAR_PREFIX_BYTES {
+            return None;
+        }
         let mut packer = Self::new(SessionConfig::default());
         let ledger = &mut packer.ledger;
-        let ids = |key: &str| j.get(key)?.arr()?.iter().map(Json::parse_fact_id).collect::<Option<Vec<_>>>();
-        let keys = |key: &str| {
-            j.get(key)?.arr()?.iter().map(|row| {
-                let row = row.arr().filter(|r| r.len() == 2)?;
-                Some((row[0].str()?.to_string(), row[1].parse_fact_id()?))
-            }).collect::<Option<Vec<_>>>()
-        };
-        ledger.pinned_prefix_bytes = j.get("prefix")?.str()?.as_bytes().to_vec();
+        ledger.pinned_prefix_bytes = prefix.as_bytes().to_vec();
         ledger.pinned_prefix_tokens = fit_tokens(&ledger.pinned_prefix_bytes, u32::MAX).1;
         ledger.pinned_fact_ids = ids("pinned")?;
-        ledger.pinned_fact_keys = keys("pinned_keys").unwrap_or_else(|| {
-            ledger.pinned_fact_ids.iter().map(|&id| (String::new(), id)).collect()
-        });
+        ledger.pinned_fact_keys = match j.get("pinned_keys") {
+            Some(_) => keys("pinned_keys")?,
+            None => ledger.pinned_fact_ids.iter().map(|&id| (String::new(), id)).collect(),
+        };
         ledger.turn_count = j.get("turn")?.u32()?;
-        let restored_keys = keys("emitted_keys").unwrap_or_else(|| {
-            ids("emitted").unwrap_or_default().into_iter().map(|id| (String::new(), id)).collect()
-        });
+        let restored_keys = match j.get("emitted_keys") {
+            Some(_) => keys("emitted_keys")?,
+            None => ids("emitted").unwrap_or_default().into_iter().map(|id| (String::new(), id)).collect(),
+        };
         for key in restored_keys {
             ledger.emitted.entry(key.clone()).or_default();
-            ledger.fact_version_serials.insert(key, 1);
+            ledger.fact_version_serials.entry(key).or_insert(1);
+        }
+        // Older sidecars carry no version serials; `1` above is the safe default.
+        if j.get("versions").is_some() {
+            for (key, version) in pairs("versions")? {
+                ledger.fact_version_serials.insert(key, u32::try_from(version).ok()?);
+            }
         }
         if let Some(rows) = j.get("excerpt_keys").and_then(Json::arr) {
+            if rows.len() > MAX_SIDECAR_EXCERPTS {
+                return None;
+            }
             for row in rows {
                 let row = row.arr().filter(|r| r.len() == 3)?;
-                let key = (row[0].str()?.to_string(), row[1].parse_fact_id()?);
+                let source = row[0].str()?;
+                if source.len() > MAX_SIDECAR_KEY_BYTES {
+                    return None;
+                }
+                let key = (source.to_string(), row[1].parse_fact_id()?);
                 ledger.emitted.entry(key).or_default().insert(row[2].parse_fact_id()?);
             }
-        } else {
+        } else if let Some(rows) = j.get("excerpts").and_then(Json::arr) {
             // Older ledgers lack excerpt hashes and source tags.
-            for row in j.get("excerpts").and_then(Json::arr).unwrap_or_default() {
+            if rows.len() > MAX_SIDECAR_EXCERPTS {
+                return None;
+            }
+            for row in rows {
                 let row = row.arr().filter(|r| r.len() == 2)?;
                 let key = (String::new(), row[0].parse_fact_id()?);
                 ledger.emitted.entry(key).or_default().insert(row[1].parse_fact_id()?);
@@ -581,6 +683,8 @@ impl SessionPacker {
         let mut lines = Vec::new();
         let mut patches = Vec::new();
         let mut delta_tokens = 0u32;
+        // A budget that shrank below the frozen prefix must still bound it.
+        self.ledger.refit_prefix(self.config.budget_tokens);
         self.retract(retired, &mut lines, &mut patches, &mut delta_tokens);
         let mut emitted: Vec<u64> = patches.iter().filter(|p| !p.retract).map(|p| p.new_version).collect();
         let mut keys: Vec<FactKey> =
@@ -912,9 +1016,15 @@ impl PreconsciousTracker {
             self.session_order.push_back(session_id.to_string());
             self.seen_by_session.insert(session_id.to_string(), SessionSeen::default());
         }
-        let seen = self.seen_by_session.get_mut(session_id).expect("session just inserted");
+        let Some(seen) = self.seen_by_session.get_mut(session_id) else {
+            return PreconsciousDelta { passthrough: true, ..Default::default() };
+        };
         let mut new_identifiers = Vec::new();
         for id in extracted {
+            if new_identifiers.len() == MAX_NEW_IDENTIFIERS {
+                // Leave the rest unseen; later turns report them.
+                break;
+            }
             if seen.insert(id.clone()) {
                 new_identifiers.push(id);
             }
@@ -988,6 +1098,7 @@ fn is_salient_identifier(tok: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Json;
 
     fn cand(id: u64, text: &str, score: f32, version: u32) -> SessionCandidate {
         SessionCandidate { fact_id: id, text: text.into(), score, version }
@@ -1207,5 +1318,121 @@ mod tests {
         let evicted = single.observe("s1", "Sym_0", None);
         assert!(evicted.triggered);
         assert_eq!(evicted.new_identifiers, vec!["Sym_0".to_string()]);
+    }
+
+    #[test]
+    fn observe_caps_identifiers_per_call() {
+        let mut tracker = PreconsciousTracker::new(4096);
+        let stream: String = (0..200).map(|i| format!("Sym_{i} ")).collect();
+        let first = tracker.observe("s1", &stream, None);
+        assert!(first.triggered);
+        assert_eq!(first.new_identifiers.len(), MAX_NEW_IDENTIFIERS);
+        // Deferred identifiers arrive on later calls instead of being dropped.
+        let second = tracker.observe("s1", &stream, None);
+        assert_eq!(second.new_identifiers.len(), MAX_NEW_IDENTIFIERS);
+        assert_ne!(first.new_identifiers[0], second.new_identifiers[0]);
+    }
+
+    #[test]
+    fn restore_keeps_version_serials() {
+        let cfg = SessionConfig { budget_tokens: 200, delta_budget_tokens: 64, ..Default::default() };
+        let mut packer = SessionPacker::new(cfg);
+        packer.pack_turn("t1", &[cand(1, "api_port is 8080", 2.0, 3)]);
+        let mut restored = SessionPacker::restore(&packer.snapshot()).expect("sidecar round trip");
+        restored.configure(cfg);
+        assert_eq!(restored.ledger().fact_version(1), Some(3));
+
+        // Replaying the same version must stay quiet; only a real bump patches.
+        let same = restored.pack_turn("t2", &[cand(1, "api_port is 8080", 2.0, 3)]);
+        assert!(same.patches.is_empty(), "{}", same.tail_delta_text);
+        let bumped = restored.pack_turn("t3", &[cand(1, "api_port is 9090", 2.0, 4)]);
+        assert!(bumped.tail_delta_text.contains("[PATCH #s3->#s4]"), "{}", bumped.tail_delta_text);
+    }
+
+    #[test]
+    fn shrinking_the_budget_refits_the_frozen_prefix() {
+        let wide = SessionConfig { budget_tokens: 240, delta_budget_tokens: 64, ..Default::default() };
+        let mut packer = SessionPacker::new(wide);
+        let facts = [
+            cand(1, "api_port is 8080", 3.0, 1),
+            cand(2, "cache_ttl is 60s", 2.0, 1),
+            cand(3, "region is ap-northeast-1", 1.0, 1),
+        ];
+        let t1 = packer.pack_turn("t1", &facts);
+        let frozen = t1.kv_prefix_text.clone();
+        let shrink = (t1.prefix_tokens / 2).max(1);
+        assert!(shrink < t1.prefix_tokens, "prefix of {} tokens cannot shrink", t1.prefix_tokens);
+
+        packer.configure(SessionConfig { budget_tokens: shrink, delta_budget_tokens: 8, ..wide });
+        let t2 = packer.pack_turn("t2", &facts);
+        assert!(t2.prefix_tokens <= shrink, "{} > {shrink}", t2.prefix_tokens);
+        assert!(frozen.starts_with(&t2.kv_prefix_text));
+        assert!(t2.kv_prefix_text.len() < frozen.len());
+        assert!(!t2.prefix_byte_identical);
+    }
+
+    #[test]
+    fn refit_prefix_stops_at_first_non_fitting_line() {
+        let wide = SessionConfig { budget_tokens: 400, delta_budget_tokens: 64, ..Default::default() };
+        let mut packer = SessionPacker::new(wide);
+        let facts = [
+            cand(1, "short_a is 1", 3.0, 1),
+            cand(2, &"long_middle_entry ".repeat(20), 2.0, 1),
+            cand(3, "short_c is 3", 1.0, 1),
+        ];
+        let t1 = packer.pack_turn("t1", &facts);
+        let frozen = t1.kv_prefix_text.clone();
+        let line1 = frozen.lines().next().unwrap();
+        let line3 = frozen.lines().last().unwrap();
+        let budget = fit_tokens(format!("{line1}\n{line3}").as_bytes(), u32::MAX).1;
+        assert!(budget < t1.prefix_tokens);
+
+        packer.configure(SessionConfig { budget_tokens: budget, delta_budget_tokens: 8, ..wide });
+        let t2 = packer.pack_turn("t2", &facts);
+        assert!(frozen.starts_with(&t2.kv_prefix_text), "refit broke prefix: {:?}", t2.kv_prefix_text);
+        assert_eq!(t2.kv_prefix_text, line1);
+    }
+
+    #[test]
+    fn restore_rejects_hostile_sidecars() {
+        let valid = SessionPacker::new(SessionConfig::default()).snapshot();
+        assert!(SessionPacker::restore(&valid).is_some());
+
+        let oversized = format!(
+            r#"{{"prefix":"{}","pinned":[],"turn":1}}"#,
+            "x".repeat(MAX_SIDECAR_PREFIX_BYTES + 1)
+        );
+        assert!(SessionPacker::restore(&Json::parse(&oversized).unwrap()).is_none());
+
+        let crowded = format!(
+            r#"{{"prefix":"","pinned":[{}],"turn":1}}"#,
+            vec!["\"1\""; MAX_SIDECAR_ENTRIES + 1].join(",")
+        );
+        assert!(SessionPacker::restore(&Json::parse(&crowded).unwrap()).is_none());
+
+        let long_key = format!(
+            r#"{{"prefix":"","pinned":["1"],"pinned_keys":[["{}","1"]],"turn":1}}"#,
+            "m".repeat(MAX_SIDECAR_KEY_BYTES + 1)
+        );
+        assert!(SessionPacker::restore(&Json::parse(&long_key).unwrap()).is_none());
+
+        let bad_version = r#"{"prefix":"","pinned":["1"],"versions":[["","1","4294967296"]],"turn":1}"#;
+        assert!(SessionPacker::restore(&Json::parse(bad_version).unwrap()).is_none());
+
+        let excerpts = format!(
+            r#"{{"prefix":"","pinned":[],"excerpts":[{}],"turn":1}}"#,
+            vec!["[\"1\",\"1\"]"; MAX_SIDECAR_EXCERPTS + 1].join(",")
+        );
+        assert!(SessionPacker::restore(&Json::parse(&excerpts).unwrap()).is_none());
+    }
+
+    #[test]
+    fn restore_accepts_legacy_sidecars() {
+        let legacy = r#"{"prefix":"api_port is 8080","pinned":["1"],"emitted":["1"],"excerpts":[["1","7"]],"turn":2}"#;
+        let restored = SessionPacker::restore(&Json::parse(legacy).expect("valid legacy sidecar"))
+            .expect("legacy sidecar");
+        assert_eq!(restored.emitted_keys(), vec![(String::new(), 1)]);
+        assert_eq!(restored.ledger().key_version("", 1), Some(1));
+        assert_eq!(restored.ledger().pinned_prefix_tokens(), fit_tokens(b"api_port is 8080", u32::MAX).1);
     }
 }

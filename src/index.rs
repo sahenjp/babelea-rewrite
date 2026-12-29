@@ -261,7 +261,8 @@ impl Segment {
         let names = &self.buf[self.h.names as usize..self.h.speakers as usize];
         let get = || {
             let s = self.sessions().get(sess as usize)?;
-            names.get(s.name_off as usize..s.name_off as usize + s.name_len as usize)
+            let a = s.name_off as usize;
+            names.get(a..a.checked_add(s.name_len as usize)?)
         };
         get().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("")
     }
@@ -275,7 +276,7 @@ impl Segment {
     /// Slot range of a session, clamped to the segment.
     pub fn session_slots(&self, sess: u32) -> std::ops::Range<usize> {
         let Some(s) = self.sessions().get(sess as usize) else { return 0..0 };
-        let end = (s.first as usize + s.count as usize).min(self.slots());
+        let end = (s.first as usize).saturating_add(s.count as usize).min(self.slots());
         (s.first as usize).min(end)..end
     }
 
@@ -301,10 +302,8 @@ impl Segment {
     /// Hints the CPU to pull the posting block at `off` into L1 cache.
     #[inline(always)]
     pub(crate) fn prefetch_post(&self, off: u32) {
-        let byte_off = self.h.post as usize + off as usize * 4;
-        if byte_off >= self.buf.len() {
-            return;
-        }
+        let byte_off = (off as usize).checked_mul(4).and_then(|x| x.checked_add(self.h.post as usize));
+        let Some(byte_off) = byte_off.filter(|&at| at < self.buf.len()) else { return };
         // SAFETY: `byte_off < self.buf.len()` stays inside the segment buffer.
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -315,6 +314,8 @@ impl Segment {
             let ptr = self.buf.as_ptr().add(byte_off);
             std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, preserves_flags, readonly));
         }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = byte_off;
     }
 
     /// Returns `(df, posting_word_offset)` for `hash` without constructing a `Postings` iterator.
@@ -340,8 +341,8 @@ impl Segment {
     #[inline(always)]
     pub(crate) fn postings_at(&self, df: u32, off: u32) -> Postings<'_> {
         let post = &self.buf[self.h.post as usize..];
-        let rest = post.get(off as usize * 4..).unwrap_or(&[]);
-        Postings { rest, left: df, chunks: self.slots().div_ceil(CHUNK) }
+        let rest = (off as usize).checked_mul(4).and_then(|at| post.get(at..)).unwrap_or(&[]);
+        Postings { rest, left: df, slots: self.slots() }
     }
 
     /// Returns the document frequency and postings of a term.
@@ -376,7 +377,7 @@ pub struct Block<'a> {
 pub struct Postings<'a> {
     rest: &'a [u8],
     left: u32,
-    chunks: usize,
+    slots: usize,
 }
 
 impl<'a> Iterator for Postings<'a> {
@@ -389,10 +390,16 @@ impl<'a> Iterator for Postings<'a> {
         let head: &[u16] = cast(&self.rest[..4])?;
         let (chunk, n) = (head[0] as usize, head[1] as usize + 1);
         let size = (4 + 3 * n + 3) & !3;
-        if chunk >= self.chunks || size > self.rest.len() || n > self.left as usize {
+        // Slots of this chunk that exist in the segment.
+        let limit = chunk.checked_mul(CHUNK).and_then(|first| self.slots.checked_sub(first)).unwrap_or(0);
+        if limit == 0 || size > self.rest.len() || n > self.left as usize {
             return None;
         }
-        let docs = cast(&self.rest[4..4 + 2 * n])?;
+        let docs: &[u16] = cast(&self.rest[4..4 + 2 * n])?;
+        // A full scan, not an early exit, so it vectorises.
+        if limit < CHUNK && usize::from(docs.iter().fold(0, |m, &d| m.max(d))) >= limit {
+            return None;
+        }
         let imps = &self.rest[4 + 2 * n..4 + 3 * n];
         self.rest = &self.rest[size..];
         self.left -= n as u32;
@@ -485,11 +492,12 @@ fn lex_part(part: &[(u32, u32, Input)]) -> Lexed {
 
 /// Splits `items` into up to `parts` runs of similar text size.
 fn split_even<'a, 'b>(items: &'a [(u32, u32, Input<'b>)], parts: usize) -> Vec<&'a [(u32, u32, Input<'b>)]> {
-    let total: usize = items.iter().map(|x| x.2.text.len()).sum();
-    let (mut out, mut start, mut acc) = (vec![], 0, 0);
+    // Products of byte counts and part numbers can exceed a 32-bit `usize`.
+    let total: u128 = items.iter().map(|x| x.2.text.len() as u128).sum();
+    let (mut out, mut start, mut acc) = (vec![], 0, 0u128);
     for (i, x) in items.iter().enumerate() {
-        acc += x.2.text.len();
-        if acc * parts >= total * (out.len() + 1) || i + 1 == items.len() {
+        acc += x.2.text.len() as u128;
+        if acc * parts as u128 >= total * (out.len() as u128 + 1) || i + 1 == items.len() {
             out.push(&items[start..=i]);
             start = i + 1;
         }
@@ -713,6 +721,7 @@ fn probe(table: &[(u64, u32)], h: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::Aligned;
 
     fn seg(texts: &[(&str, &str)]) -> Segment {
         let v: Vec<Input> = texts
@@ -785,6 +794,21 @@ mod tests {
         s.verify_utf8().unwrap();
         assert_eq!(s.inputs().next().unwrap().text, "remember the milk");
         assert!(flip(&old, text, 0x80).is_err());
+    }
+
+    #[test]
+    fn postings_outside_the_segment_are_dropped() {
+        // One block: chunk, count - 1, two slots and two impacts, padded.
+        let block = |chunk: u16, last: u16| {
+            let mut b: Vec<u16> = vec![chunk, 1, 0, last];
+            b.extend([0x0101, 0]);
+            Aligned::from(bytes_of(&b))
+        };
+        for (chunk, last, ok) in [(0, 3, true), (0, 4, false), (1, 0, false), (u16::MAX, 0, false)] {
+            let b = block(chunk, last);
+            let mut p = Postings { rest: &b, left: 2, slots: 4 };
+            assert_eq!(p.next().is_some(), ok, "{chunk} {last}");
+        }
     }
 
     #[test]

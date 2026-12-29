@@ -11,6 +11,8 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 pub const TURNS_MAGIC: [u8; 8] = *b"BABTRN\x01\0";
 const TURNS_HEADER_LEN: usize = 8 + 8 + 1 + 4 + 4;
 const MIN_TURN_RECORD_LEN: usize = 4 + 4 + 4 + 1 + 4 + 1;
+/// Inactive turns tolerated before a LatestWins re-ingest reclaims them.
+const DEAD_TURN_COMPACT_THRESHOLD: usize = 64;
 
 /// Reads the revision from the first 16 bytes of a binary turn snapshot.
 pub fn read_binary_revision(head: &[u8]) -> Option<u64> {
@@ -126,6 +128,13 @@ impl MemoryIndex {
             quarantined,
             active: true,
         });
+        // Re-ingesting one key must not grow the store without bound.
+        if self.duplicate_policy == DuplicatePolicy::LatestWins {
+            let dead = self.turns.len().saturating_sub(self.key_to_idx.len());
+            if dead >= DEAD_TURN_COMPACT_THRESHOLD && dead * 2 >= self.turns.len() {
+                self.compact();
+            }
+        }
         true
     }
 
@@ -274,11 +283,19 @@ impl MemoryIndex {
 
     /// Serializes active turns into a CRC32C-verified little-endian binary snapshot.
     pub fn to_binary(&self, revision: u64) -> Vec<u8> {
+        // Unrepresentable sizes cannot occur in practice; an empty buffer fails
+        // `from_binary` closed instead of aborting the process.
+        self.try_to_binary(revision).unwrap_or_default()
+    }
+
+    /// Serializes like [`Self::to_binary`], returning `None` if a field or the
+    /// turn count does not fit the format's `u32` widths.
+    pub fn try_to_binary(&self, revision: u64) -> Option<Vec<u8>> {
         let policy_byte = match self.duplicate_policy {
             DuplicatePolicy::LatestWins => 0u8,
             DuplicatePolicy::FirstWins => 1u8,
         };
-        let active_count = u32::try_from(self.active_count()).expect("turn count exceeds u32");
+        let active_count = u32::try_from(self.active_count()).ok()?;
         let mut out = Vec::with_capacity(TURNS_HEADER_LEN + self.active_count() * 48);
         out.extend_from_slice(&TURNS_MAGIC);
         out.extend_from_slice(&revision.to_le_bytes());
@@ -288,16 +305,16 @@ impl MemoryIndex {
         for entry in self.turns.iter().filter(|t| t.active) {
             let t = &entry.turn;
             out.extend_from_slice(&t.day.to_le_bytes());
-            write_len_str(&mut out, &t.session);
-            write_len_str(&mut out, &t.turn_id);
+            write_len_str(&mut out, &t.session)?;
+            write_len_str(&mut out, &t.turn_id)?;
             match &t.speaker {
                 None => out.push(0),
                 Some(s) => {
                     out.push(1);
-                    write_len_str(&mut out, s);
+                    write_len_str(&mut out, s)?;
                 }
             }
-            write_len_str(&mut out, &t.text);
+            write_len_str(&mut out, &t.text)?;
             match entry.fact_id {
                 None => out.push(0),
                 Some(id) => {
@@ -309,7 +326,7 @@ impl MemoryIndex {
         // Checksum covers magic, revision, policy, turn count, zeroed CRC slot, and payload.
         let crc = crc32c(&out);
         out[21..25].copy_from_slice(&crc.to_le_bytes());
-        out
+        Some(out)
     }
 
     /// Validates the snapshot and restores its turns and revision.
@@ -381,10 +398,11 @@ impl MemoryIndex {
     }
 }
 
-fn write_len_str(out: &mut Vec<u8>, s: &str) {
-    let len = u32::try_from(s.len()).expect("string exceeds u32");
+fn write_len_str(out: &mut Vec<u8>, s: &str) -> Option<()> {
+    let len = u32::try_from(s.len()).ok()?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(s.as_bytes());
+    Some(())
 }
 
 fn read_len_str(payload: &[u8], cur: &mut usize) -> Option<String> {
@@ -633,6 +651,33 @@ mod tests {
             .0
             .visible_turns()
             .eq([&kept]));
+    }
+
+    #[test]
+    fn latest_wins_reclaims_replaced_turns() {
+        let mut idx = MemoryIndex::new();
+        for day in 0..1_000 {
+            assert!(idx.ingest(turn("s1", "t1", day, "replaced")));
+        }
+        assert_eq!(idx.stats().active_turns, 1);
+        assert!(idx.stats().stored_turns < 2 * DEAD_TURN_COMPACT_THRESHOLD, "{}", idx.stats().stored_turns);
+        assert!(idx.visible_turns().eq([&turn("s1", "t1", 999, "replaced")]));
+
+        // FirstWins keeps one turn per key too, without needing compaction.
+        let mut first = MemoryIndex::with_policy(DuplicatePolicy::FirstWins);
+        for day in 0..1_000 {
+            first.ingest(turn("s1", "t1", day, "kept"));
+        }
+        assert_eq!(first.stats(), MemoryStats { active_turns: 1, stored_turns: 1, sessions: 1 });
+    }
+
+    #[test]
+    fn binary_serialization_reports_unrepresentable_inputs() {
+        let mut idx = MemoryIndex::new();
+        idx.ingest(turn("s1", "t1", 1, "apollo staging endpoint is api.internal"));
+        assert_eq!(idx.to_binary(5), idx.try_to_binary(5).expect("representable snapshot"));
+        assert_eq!(MemoryIndex::from_binary(&idx.to_binary(5)).map(|(_, rev)| rev), Some(5));
+        assert_eq!(MemoryIndex::new().to_binary(1), MemoryIndex::new().try_to_binary(1).expect("empty snapshot"));
     }
 
     #[test]

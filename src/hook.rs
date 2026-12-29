@@ -95,6 +95,9 @@ pub fn prefetch(
     delta: u32,
     kv: bool,
 ) -> Result<Json> {
+    if session.len() > 256 || session.chars().any(char::is_control) {
+        return Err(Error::new(std::io::ErrorKind::InvalidInput, "invalid session_id"));
+    }
     let path =
         sidecar(engine.memory.main.path(), &format!(".kv.{}.json", crate::proof::sha256_hex(session.as_bytes())));
     let _lock = if kv {
@@ -131,6 +134,10 @@ pub fn prefetch(
 }
 
 pub fn ingest(engine: &mut BabeleaEngine, session: &str, body: &str, pack: &str, tier: &str) -> Result<usize> {
+    // Reject invalid session ids up front so upsert never leaves partial writes.
+    if session.is_empty() || session.len() > 256 || session.chars().any(char::is_control) {
+        return Err(Error::new(std::io::ErrorKind::InvalidInput, "invalid session_id"));
+    }
     let mut kept = 0;
     for sentence in crate::facts::atomize_prose(body) {
         let (_, r) = engine.call(
@@ -151,4 +158,43 @@ pub fn ingest(engine: &mut BabeleaEngine, session: &str, body: &str, pack: &str,
         }
     }
     Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineConfig;
+    use crate::serve::Memory;
+    use crate::store::Store;
+
+    fn engine(name: &str) -> BabeleaEngine {
+        let dir = std::env::temp_dir().join(format!("bab-hook-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        BabeleaEngine::new(
+            Memory::new(Store::open(&dir.join("main"), true).unwrap(), vec![]),
+            EngineConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ingest_rejects_bad_session_before_writing_anything() {
+        let mut e = engine("reject");
+        let over = "s".repeat(257);
+        for bad in ["", "s\ninject", over.as_str()] {
+            assert!(ingest(&mut e, bad, "Orion runs on port 8080. Atlas runs on port 9090.", "p", "L2Verified").is_err());
+        }
+        assert_eq!(e.memory.main.len(), 0);
+    }
+
+    #[test]
+    fn hooks_accept_200_byte_session_and_empty_prefetch_session() {
+        let mut e = engine("compat");
+        let s200 = "s".repeat(200);
+        let kept = ingest(&mut e, &s200, "Orion runs on port 8080. Atlas runs on port 9090.", "p", "L2Verified").unwrap();
+        assert_eq!(kept, 2);
+        assert!(prefetch(&mut e, &s200, "Orion port", 200, 64, true).is_ok());
+        assert!(prefetch(&mut e, "", "Orion port", 200, 64, false).is_ok());
+    }
 }

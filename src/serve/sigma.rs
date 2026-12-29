@@ -7,9 +7,64 @@ use crate::whatif::{AtomKind, UnsatEngine};
 use crate::{json::Json, obj, web::WebCache};
 use std::borrow::BorrowMut;
 use std::collections::HashSet;
-use std::io::{Error, Result};
+use std::io::{Error, Read, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Largest source a proof is taken over; bigger inputs are refused, not parsed.
+const MAX_BSRC: usize = 16 << 20;
+
+/// Reads a file refusing sizes past the proof-source cap.
+fn read_capped(p: &Path) -> Result<Vec<u8>> {
+    let mut data = vec![];
+    std::fs::File::open(p)?.take(MAX_BSRC as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > MAX_BSRC {
+        return Err(bad("file over 16 MiB"));
+    }
+    Ok(data)
+}
+
+/// Linear substring search: Two-Way on text, KMP over raw bytes.
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if let (Ok(h), Ok(n)) = (str::from_utf8(hay), str::from_utf8(needle)) {
+        return h.find(n);
+    }
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if hay.len() < needle.len() {
+        return None;
+    }
+    let mut fail = vec![0usize; needle.len()];
+    let (mut i, mut j) = (1, 0);
+    while i < needle.len() {
+        if needle[i] == needle[j] {
+            fail[i] = j + 1;
+            i += 1;
+            j += 1;
+        } else if j > 0 {
+            j = fail[j - 1];
+        } else {
+            fail[i] = 0;
+            i += 1;
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < hay.len() {
+        if hay[i] == needle[j] {
+            i += 1;
+            j += 1;
+            if j == needle.len() {
+                return Some(i - j);
+            }
+        } else if j > 0 {
+            j = fail[j - 1];
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
 
 fn hex(data: &[u8]) -> String {
     use std::fmt::Write;
@@ -72,18 +127,21 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         {
             return Err(bad(format!("expected a bound .{ext} file")));
         }
-        std::fs::read(p)
+        read_capped(&p)
     }
     /// The named or bound source, else the live facts in id order.
     fn source(&self, a: &Args) -> Result<(Vec<u8>, Origin)> {
         if let Some(s) = a.string("bsrc_text")? {
+            if s.len() > MAX_BSRC {
+                return Err(bad("bsrc_text over 16 MiB"));
+            }
             return Ok((s.as_bytes().to_vec(), Origin::Given));
         }
         if let Some(s) = a.string("bsrc_path")? {
             return Ok((self.read_bound(Path::new(s), "bsrc")?, Origin::Given));
         }
         if let Some(p) = &self.state.config.default_bsrc_path {
-            return Ok((std::fs::read(p)?, Origin::File(p.clone())));
+            return Ok((read_capped(p)?, Origin::File(p.clone())));
         }
         let p = self.memory.borrow().main.path().with_extension("bsrc");
         if p.exists() {
@@ -189,8 +247,7 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
                 if text.is_empty() {
                     return Err(bad("empty fact"));
                 }
-                let start =
-                    src.windows(text.len()).position(|w| w == text).ok_or_else(|| bad("fact missing from source"))?;
+                let start = find_sub(&src, text).ok_or_else(|| bad("fact missing from source"))?;
                 spans.push(ProofSpan {
                     fact_id: id,
                     byte_start: start.try_into().map_err(Error::other)?,
@@ -366,4 +423,40 @@ pub(super) fn web_result(root: &Path, dir: &Path, a: &Args) -> Result<Json> {
         "quarantined_injection_count"=>out.claims.quarantined_count() as u64,"total_quarantined_claims"=>out.claims.quarantined_count() as u64,
         "promoted_l1_count"=>0u64,"bsrc_path"=>path("bsrc"),"bproof_path"=>path("bproof"),"bproof_valid"=>v.valid,"bsrc_merkle_root_hex"=>hex(&proof::merkle_root(&out.bsrc).0)},
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineConfig;
+    use crate::store::Store;
+
+    #[test]
+    fn find_sub_stays_linear_on_large_sources() {
+        let tail = "Rotate the deploy key on Friday.";
+        let hay = format!("{}{tail}", "x".repeat(1 << 20));
+        assert_eq!(find_sub(hay.as_bytes(), tail.as_bytes()), Some(hay.len() - tail.len()));
+        assert_eq!(find_sub(hay.as_bytes(), b"missing entirely"), None);
+        // Repeated-prefix haystacks are the quadratic worst case of a naive scan.
+        let worst = "ab".repeat(1 << 18);
+        let needle = format!("{}c", "ab".repeat(1 << 10));
+        assert_eq!(find_sub(worst.as_bytes(), needle.as_bytes()), None);
+        // Raw-byte sources fall back to KMP.
+        assert_eq!(find_sub(b"\xff\x00\xffabc\xff", b"abc"), Some(3));
+        assert_eq!(find_sub(b"abc", b"abcd"), None);
+    }
+
+    #[test]
+    fn oversized_sources_are_refused() {
+        let dir = std::env::temp_dir().join(format!("bab-sigma-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mem = Memory::new(Store::open(&dir.join("main"), true).unwrap(), vec![]);
+        let mut engine = BabeleaEngine::new(mem, EngineConfig::default()).unwrap();
+        let big = "a".repeat(MAX_BSRC + 1);
+        let err = engine
+            .issue_proof(&obj! {"bsrc_text"=>big, "spans"=>Json::Arr(vec![])})
+            .unwrap_err();
+        assert!(err.to_string().contains("16 MiB"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

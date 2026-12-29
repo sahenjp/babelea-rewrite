@@ -17,24 +17,55 @@ const MAX_PROPOSAL: usize = 64;
 fn propose<'a>(context: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
     let longest = prefix.len().min(MAX_SUFFIX);
     let shortest = longest.clamp(1, MIN_SUFFIX);
-    // The last byte is excluded from matching because nothing would follow it.
-    let head = &context[..context.len().checked_sub(1)?];
-    for n in (shortest..=longest).rev() {
-        let suffix = &prefix[prefix.len() - n..];
-        if let Some(at) = head.windows(n).rposition(|w| w == suffix) {
-            let rest = &context[at + n..];
-            let mut len = rest.len().min(MAX_PROPOSAL);
-            if let Some(line) = rest[..len].iter().position(|&b| b == b'\n') {
-                len = line + 1;
+    let (left, tail) = prefix[prefix.len() - longest..].split_at(longest - shortest);
+    // `(length, end)` of the longest match; scanning backwards keeps the latest on ties.
+    let (mut best, mut end) = (0, 0);
+    // Matches end before the last byte, because nothing would follow them there.
+    for e in (shortest..context.len()).rev() {
+        if !context[..e].ends_with(tail) {
+            continue;
+        }
+        let before = context[..e - shortest].iter().rev();
+        let n = shortest + before.zip(left.iter().rev()).take_while(|(a, b)| a == b).count();
+        if n > best {
+            (best, end) = (n, e);
+            if n == longest {
+                break;
             }
-            // Do not end inside a UTF-8 sequence.
-            while len > 0 && len < rest.len() && rest[len] & 0xc0 == 0x80 {
-                len -= 1;
-            }
-            return (len > 0).then(|| &rest[..len]);
         }
     }
-    None
+    if best == 0 {
+        return None;
+    }
+    let rest = &context[end..];
+    let mut len = rest.len().min(MAX_PROPOSAL);
+    if let Some(line) = rest[..len].iter().position(|&b| b == b'\n') {
+        len = line + 1;
+    }
+    // Do not end inside a UTF-8 sequence.
+    while len > 0 && len < rest.len() && rest[len] & 0xc0 == 0x80 {
+        len -= 1;
+    }
+    if len == rest.len() {
+        len -= incomplete_tail(rest);
+    }
+    (len > 0).then(|| &rest[..len])
+}
+
+/// Returns how many trailing bytes of `b` start an unfinished UTF-8 sequence.
+fn incomplete_tail(b: &[u8]) -> usize {
+    let Some(back) = b.iter().rev().take(3).position(|&x| x & 0xc0 != 0x80) else { return 0 };
+    let need = match b[b.len() - 1 - back] {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
+    };
+    if need > back + 1 {
+        back + 1
+    } else {
+        0
+    }
 }
 
 /// Proposes bytes likely to follow `prefix`, copied from `context`.
@@ -201,6 +232,62 @@ mod tests {
             assert_eq!(babelea_draft_propose(null(), 1, null(), 1, null_mut(), 0, &mut n), ERR_NULL_PTR);
             assert_eq!(babelea_draft_propose(null(), 1, null(), 1, null_mut(), 0, null_mut()), ERR_NULL_PTR);
         }
+    }
+
+    #[test]
+    fn drafts_never_end_inside_a_character() {
+        for c in ["é", "あ", "😀"] {
+            for cut in 1..c.len() {
+                let context = [b"key: ab", &c.as_bytes()[..cut]].concat();
+                assert_eq!(propose(&context, b"key: "), Some(&b"ab"[..]), "{c} {cut}");
+                // Nothing is left when only the partial character follows.
+                assert_eq!(propose(&context, b"key: ab"), None, "{c} {cut}");
+            }
+            let context = format!("key: {c}");
+            assert_eq!(propose(context.as_bytes(), b"key: "), Some(c.as_bytes()));
+        }
+    }
+
+    /// The straightforward per-length search that `propose` must agree with.
+    fn longest_then_latest<'a>(context: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+        let longest = prefix.len().min(MAX_SUFFIX);
+        let head = &context[..context.len().checked_sub(1)?];
+        (longest.clamp(1, MIN_SUFFIX)..=longest).rev().find_map(|n| {
+            let at = head.windows(n).rposition(|w| w == &prefix[prefix.len() - n..])?;
+            Some(&context[at + n..])
+        })
+    }
+
+    #[test]
+    fn drafts_match_the_exhaustive_search() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % n
+        };
+        for _ in 0..20_000 {
+            let alphabet = &b"ab\n"[..1 + next(3)];
+            let context: Vec<u8> = (0..next(200)).map(|_| alphabet[next(alphabet.len())]).collect();
+            let prefix: Vec<u8> = (0..1 + next(80)).map(|_| alphabet[next(alphabet.len())]).collect();
+            let want = longest_then_latest(&context, &prefix).map(|rest| {
+                let len = rest.len().min(MAX_PROPOSAL);
+                &rest[..rest[..len].iter().position(|&b| b == b'\n').map_or(len, |line| line + 1)]
+            });
+            assert_eq!(propose(&context, &prefix), want);
+        }
+    }
+
+    #[test]
+    fn drafts_stay_fast_on_repetitive_input() {
+        // Every position nearly matches the longest suffix, the worst case for the scan.
+        let context = vec![b'a'; 1 << 20];
+        let mut prefix = [b'a'; MAX_SUFFIX];
+        prefix[0] = b'b';
+        assert_eq!(propose(&context, &prefix), Some(&b"a"[..]));
+        prefix[MAX_SUFFIX - 1] = b'b';
+        assert_eq!(propose(&context, &prefix), None);
     }
 
     #[test]

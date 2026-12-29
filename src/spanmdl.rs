@@ -987,7 +987,7 @@ impl SpanIndex {
             }
             if is_identifier(raw)
                 && !self.contains_chars(&f_word.chars)
-                && (self.longest_known_chars(&f_word.chars) as f64) < 0.6 * chars as f64
+                && (self.longest_known_chars(&f_word.chars) as f64) < 0.6 * chars.min(64) as f64
             {
                 unknown = true;
             }
@@ -1102,17 +1102,19 @@ impl SpanIndex {
     }
 
     /// Appends the widest level that fits both limits and overlaps no span.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &self,
         query: &SpanQuery,
         spans: &mut Vec<RetrievedSpan>,
+        base: &mut String,
+        base_tokens: &mut u32,
         record: usize,
         levels: &[(Range<usize>, Granularity)],
         role: SpanRole,
         gain_bits: f64,
     ) -> bool {
         let entry = &self.entries[record].record;
-        let base = join(spans);
         let mut best = None;
         for (range, granularity) in levels {
             let overlaps = spans
@@ -1122,12 +1124,34 @@ impl SpanIndex {
                 continue;
             }
             let rendered = self.render(record, range.clone(), query.ground_dates);
-            let all = if spans.is_empty() { rendered.clone() } else { format!("{base}\n{rendered}") };
-            if fits(&rendered, query.max_span_tokens) && fits(&all, query.budget_tokens) {
-                best = Some((range.clone(), *granularity, rendered));
+            let (r_len, r_tokens) = fit_tokens(rendered.as_bytes(), query.max_span_tokens);
+            if r_len != rendered.len() {
+                continue;
+            }
+            if spans.is_empty() {
+                if r_tokens <= query.budget_tokens {
+                    best = Some((range.clone(), *granularity, rendered, r_tokens));
+                }
+                continue;
+            }
+            // Account for '\n' conservatively; check exact tokenization only near budget.
+            let est = base_tokens.saturating_add(1).saturating_add(r_tokens);
+            if est.saturating_add(2) <= query.budget_tokens {
+                best = Some((range.clone(), *granularity, rendered, est));
+            } else {
+                let all = format!("{base}\n{rendered}");
+                let (n, used) = fit_tokens(all.as_bytes(), query.budget_tokens);
+                if n == all.len() {
+                    best = Some((range.clone(), *granularity, rendered, used));
+                }
             }
         }
-        let Some((bytes, granularity, rendered)) = best else { return false };
+        let Some((bytes, granularity, rendered, used)) = best else { return false };
+        if !base.is_empty() {
+            base.push('\n');
+        }
+        base.push_str(&rendered);
+        *base_tokens = used;
         spans.push(RetrievedSpan {
             record_index: record,
             record_id: entry.id.clone(),
@@ -1151,6 +1175,8 @@ impl SpanIndex {
         selected: &[(usize, f64)],
     ) -> (Vec<RetrievedSpan>, String, u32) {
         let mut spans: Vec<RetrievedSpan> = vec![];
+        let mut base = String::new();
+        let mut base_tokens = 0u32;
         for &(i, gain) in selected {
             let c = &cands[i];
             let text = &self.entries[c.record].record.text;
@@ -1162,14 +1188,25 @@ impl SpanIndex {
                 (c.sentence.clone(), Granularity::Sentence),
                 (paragraph_of(text, at), Granularity::Paragraph),
             ];
-            if self.add(query, &mut spans, c.record, &levels, SpanRole::Direct, gain) || !spans.is_empty() {
+            if self.add(query, &mut spans, &mut base, &mut base_tokens, c.record, &levels, SpanRole::Direct, gain)
+                || !spans.is_empty()
+            {
                 continue;
             }
             // Nothing fits yet: cut a window starting at the copy.
             let n =
                 fit_tokens(&text.as_bytes()[at..clause.end.max(at)], query.budget_tokens.min(query.max_span_tokens)).0;
             let window = at..at + text[at..at + n].trim_end().len();
-            self.add(query, &mut spans, c.record, &[(window, Granularity::Window)], SpanRole::Direct, gain);
+            self.add(
+                query,
+                &mut spans,
+                &mut base,
+                &mut base_tokens,
+                c.record,
+                &[(window, Granularity::Window)],
+                SpanRole::Direct,
+                gain,
+            );
         }
         if query.neighbor_turns {
             for &(i, _) in selected.iter().take(3) {
@@ -1181,7 +1218,7 @@ impl SpanIndex {
                     let text = &self.entries[n].record.text;
                     if let Some(first) = pieces(text, 0..text.len(), sentence_end).into_iter().next() {
                         let levels = [(first, Granularity::Sentence)];
-                        self.add(query, &mut spans, n, &levels, SpanRole::Neighbor, 0.0);
+                        self.add(query, &mut spans, &mut base, &mut base_tokens, n, &levels, SpanRole::Neighbor, 0.0);
                     }
                 }
             }
@@ -1344,5 +1381,39 @@ mod tests {
         assert_ne!(pack.coverage.verdict, Verdict::Grounded, "{:?}", pack.coverage);
         let pack = ix.search(&SpanQuery::new("What is the staging port?", 200));
         assert_eq!(pack.coverage.verdict, Verdict::Grounded, "{:?}", pack.coverage);
+    }
+
+    #[test]
+    fn long_identifier_does_not_falsely_abstain() {
+        let prefix = "alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa_lambda_";
+        let known = format!("{prefix}tail_one");
+        let query_id = format!("{prefix}{}", "x".repeat(50));
+        assert!(query_id.len() > 106);
+        let fillers: Vec<String> = (0..40).map(|i| format!("metric_{i}")).collect();
+        let corpus = format!("service {known} runs on port 8080 {}", fillers.join(" "));
+        let ix: SpanIndex = [
+            SpanRecord::new("r0", corpus),
+            SpanRecord::new("r1", "unrelated background chatter about gardening and weather"),
+        ]
+        .into_iter()
+        .collect();
+        let q = format!("service {} {query_id}", fillers.join(" "));
+        let pack = ix.search(&SpanQuery::new(q, 400));
+        assert!(!ix.contains_chars(&Folded::new(&query_id).chars));
+        assert_eq!(ix.longest_known_chars(&Folded::new(&query_id).chars), 64);
+        assert_ne!(pack.coverage.verdict, Verdict::Abstain, "{:?}", pack.coverage);
+    }
+
+    #[test]
+    fn incremental_add_respects_budget_across_many_spans() {
+        let ix: SpanIndex = (0..60)
+            .map(|i| SpanRecord::new(format!("r{i}"), format!("gateway node_{i} reports status ok.")))
+            .collect();
+        let mut q = SpanQuery::new("gateway status ok", 120);
+        q.max_spans = 60;
+        let pack = ix.search(&q);
+        assert!(!pack.spans.is_empty());
+        assert!(pack.total_tokens <= 120);
+        assert_eq!(fit_tokens(pack.packed.as_bytes(), 120), (pack.packed.len(), pack.total_tokens));
     }
 }

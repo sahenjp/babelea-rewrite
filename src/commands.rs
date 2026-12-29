@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use bab::whatif::{what_if_evaluate, AtomKind, WhatIfFact};
 use bab::{hook, json::Json, obj, text};
-use std::io::{BufRead, Error, Read, Result, Write};
+use std::io::{BufRead, Error, Result, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -42,7 +42,7 @@ fn unescape(s: &str) -> String {
 }
 
 fn read_rows(path: &Path, pack: &str) -> Result<Vec<(u32, Fact)>> {
-    let body = std::fs::read_to_string(path)?;
+    let body = super::read_input(std::fs::File::open(path)?)?;
     let day = text::today();
     let tier = TrustTier::L1Corroborated;
     let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("");
@@ -153,7 +153,7 @@ fn inspect(a: &Args) -> Result<()> {
 }
 
 fn smoke(a: &Args, e: &mut BabeleaEngine, opt: &QueryOptions) -> Result<()> {
-    let raw = std::fs::read_to_string(a.at(1, "cases")?)?;
+    let raw = super::read_input(std::fs::File::open(a.at(1, "cases")?)?)?;
     let (mut pass, mut total) = (0, 0);
     for (line_no, line) in raw.lines().enumerate() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
@@ -388,8 +388,7 @@ pub(super) fn hook_command(mode: &str, argv: impl Iterator<Item = String>) -> Re
     let (body, sid) = if let Some(s) = a.pos.get(1) {
         (s.clone(), None)
     } else {
-        let mut raw = String::new();
-        std::io::stdin().read_to_string(&mut raw)?;
+        let raw = super::read_input(std::io::stdin())?;
         hook::payload(&raw)
     };
     let session = a.option("session").or(sid.as_deref()).unwrap_or("default");

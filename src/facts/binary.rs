@@ -26,8 +26,11 @@ const HAS_INDEX: u32 = 8;
 const NEGATED: u8 = 0x80;
 /// Subject links followed when loading a query's subset.
 const SUBSET_HOPS: usize = 3;
+/// Budget charged per fact and entity, so empty strings still cost something.
+const FACT_COST: u64 = 64;
+const ENTITY_COST: u64 = 16;
 
-/// Caps decoded string bytes so shared arena slices cannot expand without bound.
+/// Caps decoded bytes so shared arena slices cannot expand without bound.
 fn string_budget(file_len: usize) -> u64 {
     (file_len as u64).saturating_mul(16).max(16 << 20)
 }
@@ -83,8 +86,10 @@ struct Writer<'a> {
     seen: HashMap<&'a str, u32>,
     /// Stores every string separately, for stores that share too much to stay under the cap.
     verbatim: bool,
-    /// String bytes a reader of this output would allocate.
+    /// Budget a reader of this output would spend.
     decoded: u64,
+    /// Set when a length or offset does not fit the format; the output is then unusable.
+    overflow: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -101,11 +106,22 @@ impl<'a> Writer<'a> {
     }
 
     fn len(&mut self, n: usize) {
-        self.u32(u32::try_from(n).expect("store exceeds the binary format"));
+        let n = u32::try_from(n).unwrap_or_else(|_| {
+            self.overflow = true;
+            0
+        });
+        self.u32(n);
+    }
+
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.overflow).then_some(self.out)
     }
 
     fn str(&mut self, s: &'a str) {
-        let next = u32::try_from(self.arena.len()).expect("string arena exceeds 4 GiB");
+        let next = u32::try_from(self.arena.len()).unwrap_or_else(|_| {
+            self.overflow = true;
+            0
+        });
         self.decoded += s.len() as u64;
         let at = if self.verbatim { next } else { *self.seen.entry(s).or_insert(next) };
         if at == next {
@@ -128,6 +144,7 @@ impl<'a> Writer<'a> {
     }
 
     fn fact(&mut self, f: &'a Fact) {
+        self.decoded += FACT_COST + ENTITY_COST * f.entities.len() as u64;
         self.u64(f.id);
         self.u8(f.kind as u8 | if f.negated { NEGATED } else { 0 });
         self.u8(f.trust_tier as u8);
@@ -168,7 +185,7 @@ impl<'a> Writer<'a> {
 struct Reader<'a> {
     rest: &'a [u8],
     arena: &'a str,
-    /// Remaining bytes that decoded strings may occupy.
+    /// Remaining budget for decoded strings, facts and entities.
     budget: u64,
 }
 
@@ -242,6 +259,7 @@ impl<'a> Reader<'a> {
     }
 
     fn fact(&mut self) -> Option<Fact> {
+        self.budget = self.budget.checked_sub(FACT_COST)?;
         let id = self.u64()?;
         let tag = self.u8()?;
         let kind = [FactKind::Statement, FactKind::CodeSymbol, FactKind::Derived].get((tag & !NEGATED) as usize).copied()?;
@@ -251,6 +269,7 @@ impl<'a> Reader<'a> {
         let slot_key = if self.bool()? { Some(SlotKey { subject: self.str()?, predicate: self.str()? }) } else { None };
         let mut entities = Vec::new();
         for _ in 0..self.u32()? {
+            self.budget = self.budget.checked_sub(ENTITY_COST)?;
             let kind = ENTITY_KINDS.get(self.u8()? as usize)?.0;
             entities.push(Entity { kind, text: self.str()? });
         }
@@ -348,7 +367,8 @@ impl<'a> Side<'a> {
     }
 
     fn row(&self, n: usize) -> Option<(FactId, &'a str)> {
-        let row = self.rows.get(n * ROW..(n + 1) * ROW)?;
+        let at = n.checked_mul(ROW)?;
+        let row = self.rows.get(at..at.checked_add(ROW)?)?;
         let pack = u32::from_le_bytes(word(row, 8)) as usize;
         Some((u64::from_le_bytes(word(row, 0)), self.packs.get(pack)?))
     }
@@ -362,7 +382,8 @@ impl<'a> Side<'a> {
             let Ok(at) = found else { continue };
             let start = u32::from_le_bytes(word(&keys[at], 8)) as usize;
             let count = u32::from_le_bytes(word(&keys[at], 12)) as usize;
-            let posts = self.posts.get(start * 4..).and_then(|p| p.get(..count * 4)).unwrap_or(&[]);
+            let posts = start.checked_mul(4).zip(count.checked_mul(4));
+            let posts = posts.and_then(|(at, len)| self.posts.get(at..)?.get(..len)).unwrap_or(&[]);
             rows.extend(posts.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p)));
         }
         rows.sort_unstable();
@@ -394,6 +415,15 @@ fn body(bytes: &[u8]) -> Option<Body<'_>> {
     let (data, count) = data.split_last_chunk::<4>()?;
     let table = (u32::from_le_bytes(*count) as usize).checked_mul(RECORD)?;
     let (data, table) = data.split_at_checked(data.len().checked_sub(table)?)?;
+    // Ids and offsets both ascend as written; a shared record would be decoded repeatedly.
+    let rows = table.as_chunks::<RECORD>().0;
+    let ascending = |w: &[[u8; RECORD]]| {
+        u64::from_le_bytes(word(&w[0], 0)) < u64::from_le_bytes(word(&w[1], 0))
+            && u32::from_le_bytes(word(&w[0], 8)) < u32::from_le_bytes(word(&w[1], 8))
+    };
+    if !rows.windows(2).all(ascending) {
+        return None;
+    }
     let mut r = Reader::new(data.get(at.checked_add(12)?.checked_add(side)?..)?);
     let (flags, next_id) = (r.u32()?, r.u64()?);
     let arena = usize::try_from(r.u64()?).ok()?;
@@ -412,6 +442,9 @@ fn base_record<'a>(body: &mut Body<'a>, id: FactId) -> Option<Option<Fact>> {
     let Ok(at) = table.binary_search_by_key(&id, |e| u64::from_le_bytes(word(e, 0))) else { return Some(None) };
     let start = u32::from_le_bytes(word(&table[at], 8)) as usize;
     let mut f = record_at(body, start)?;
+    if f.id != id {
+        return None;
+    }
     if body.flags & HAS_INDEX == 0 {
         backfill_negation(&mut f);
     }
@@ -430,7 +463,7 @@ fn record_at(body: &mut Body<'_>, start: usize) -> Option<Fact> {
 }
 
 /// Encodes sorted `key -> ids` lists as a key table followed by the ids.
-fn postings(map: &BTreeMap<u64, Vec<FactId>>) -> Vec<u8> {
+fn postings(map: &BTreeMap<u64, Vec<FactId>>) -> Option<Vec<u8>> {
     let mut w = Writer::default();
     w.len(map.len());
     let mut start = 0;
@@ -442,7 +475,7 @@ fn postings(map: &BTreeMap<u64, Vec<FactId>>) -> Vec<u8> {
     }
     w.len(start);
     map.values().flatten().for_each(|&id| w.u64(id));
-    w.out
+    w.finish()
 }
 
 struct Postings<'a> {
@@ -531,7 +564,7 @@ pub fn query_binary_subset(bytes: &[u8], query: &str, use_phonetic: bool) -> Opt
         let mut next = Vec::new();
         for id in frontier {
             let f = if id & DERIVED_BIT != 0 {
-                record_at(&mut body, index.derived_offset(id)?)?
+                record_at(&mut body, index.derived_offset(id)?).filter(|f| f.id == id)?
             } else {
                 base_record(&mut body, id)??
             };
@@ -553,7 +586,7 @@ pub fn query_binary_subset(bytes: &[u8], query: &str, use_phonetic: bool) -> Opt
 }
 
 impl FactStore {
-    fn side(&self) -> Vec<u8> {
+    fn side(&self) -> Option<Vec<u8>> {
         let mut packs: Vec<&str> = Vec::new();
         let mut pack_ids: HashMap<&str, u32> = HashMap::new();
         let mut entities: HashSet<&str> = HashSet::new();
@@ -596,11 +629,11 @@ impl FactStore {
         }
         w.len(posts.len());
         posts.iter().for_each(|p| w.u32(p.1));
-        w.out
+        w.finish()
     }
 
     /// The query-time sections; `derived` lists each derived record's offset.
-    fn index_block(&self, derived: &[u8]) -> Vec<u8> {
+    fn index_block(&self, derived: &[u8]) -> Option<Vec<u8>> {
         let mut words: BTreeMap<u64, Vec<FactId>> = BTreeMap::new();
         let mut subjects: BTreeMap<u64, Vec<FactId>> = BTreeMap::new();
         let built = self.words();
@@ -624,27 +657,40 @@ impl FactStore {
             add(&mut subjects, fnv1a(subject.as_bytes()), ids);
         }
         let mut w = Writer::default();
-        for section in [&postings(&words), &postings(&subjects), derived] {
+        for section in [&postings(&words)?, &postings(&subjects)?, derived] {
             w.u64(section.len() as u64);
             w.u32(crate::sys::crc32c(section));
             w.out.extend_from_slice(section);
         }
         w.u64(w.out.len() as u64);
-        w.out
+        w.finish()
     }
 
     /// Encodes the whole store, derived state included, as checksummed little-endian bytes.
+    ///
+    /// # Panics
+    /// If the store exceeds the format's 32-bit limits; see [`FactStore::try_to_binary`].
     pub fn to_binary(&self, revision: u64, passages: u64) -> Vec<u8> {
-        let (out, decoded) = self.encode(revision, passages, false);
-        if decoded <= string_budget(out.len()) {
-            return out;
-        }
-        // Never write a file that the reader's own cap would reject.
-        self.encode(revision, passages, true).0
+        self.try_to_binary(revision, passages).expect("store exceeds the binary format")
     }
 
-    /// Returns the encoding and the string bytes decoding it would allocate.
-    fn encode(&self, revision: u64, passages: u64, verbatim: bool) -> (Vec<u8>, u64) {
+    /// Like [`FactStore::to_binary`], failing when a count or offset exceeds 4 GiB.
+    pub fn try_to_binary(&self, revision: u64, passages: u64) -> std::io::Result<Vec<u8>> {
+        let encode = |verbatim| {
+            self.encode(revision, passages, verbatim).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "store exceeds the binary format")
+            })
+        };
+        let (out, decoded) = encode(false)?;
+        if decoded <= string_budget(out.len()) {
+            return Ok(out);
+        }
+        // Never write a file that the reader's own cap would reject.
+        Ok(encode(true)?.0)
+    }
+
+    /// Returns the encoding and the budget decoding it would spend.
+    fn encode(&self, revision: u64, passages: u64, verbatim: bool) -> Option<(Vec<u8>, u64)> {
         let c = &self.config;
         let w = &c.surprise_weights;
         let mut body = Writer { verbatim, ..Writer::default() };
@@ -701,7 +747,8 @@ impl FactStore {
         }
         body.ids(self.tombstones.iter());
         body.ids(self.promoted.iter());
-        body.out.extend_from_slice(&self.index_block(&derived_rows.out));
+        let derived_rows = derived_rows.finish()?;
+        body.out.extend_from_slice(&self.index_block(&derived_rows)?);
 
         let flags = HAS_INDEX
             | c.derive_enabled as u32
@@ -710,7 +757,7 @@ impl FactStore {
         let mut hidden: Vec<FactId> = self.inactive.iter().copied().collect();
         hidden.sort_unstable();
         let live = self.facts().filter(|f| self.is_live(f.id)).count();
-        let side = self.side();
+        let side = self.side()?;
 
         let mut out = Writer::default();
         out.out.reserve(HEADER + hidden.len() * 8 + side.len() + body.arena.len() + body.out.len() + table.out.len() + 40);
@@ -737,7 +784,11 @@ impl FactStore {
         out.len(self.facts.len());
         let crc = crate::sys::crc32c(&out.out);
         out.u32(crc);
-        (out.out, body.decoded)
+        if body.overflow || table.overflow {
+            return None;
+        }
+        let decoded = body.decoded;
+        out.finish().map(|out| (out, decoded))
     }
 
     /// Decodes [`FactStore::to_binary`] output and its revision; rejects damaged input.
@@ -948,11 +999,61 @@ mod tests {
                 .collect(),
         );
         // A file deduplicated past the cap is what a decompression bomb looks like.
-        let (bomb, decoded) = s.encode(1, 0, false);
+        let (bomb, decoded) = s.encode(1, 0, false).unwrap();
         assert!(decoded > string_budget(bomb.len()));
         assert!(FactStore::from_binary(&bomb).is_none());
         // The public writer falls back to a loadable layout for the same store.
         assert_eq!(FactStore::from_binary(&s.to_binary(1, 0)).unwrap().0.len(), 600);
+    }
+
+    /// Recomputes the trailing checksum after `edit` damages the record table.
+    fn forged(bytes: &[u8], edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut b = bytes[..bytes.len() - 4].to_vec();
+        let rows = u32::from_le_bytes(word(&b, b.len() - 4)) as usize;
+        let end = b.len() - 4;
+        edit(&mut b[end - rows * RECORD..end]);
+        b.extend(crate::sys::crc32c(&b).to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn records_must_match_their_table_rows() {
+        let mut s = FactStore::default();
+        for (i, t) in ["Alice lives in Kobe.", "Carol lives in Nara."].iter().enumerate() {
+            s.apply_write(Fact::statement(i as u64 + 1, t, "p", DAY, TrustTier::L2Verified));
+        }
+        let bytes = s.to_binary(1, 0);
+        let same = forged(&bytes, |_| {});
+        assert!(query_binary_subset(&same, "Alice", true).is_some());
+        let shared = forged(&bytes, |t| t.copy_within(8..12, RECORD + 8));
+        assert!(body(&shared).is_none() && FactStore::from_binary(&shared).is_none());
+        let renamed = forged(&bytes, |t| t[..8].fill(0));
+        assert!(base_record(&mut body(&renamed).unwrap(), 0).is_none());
+    }
+
+    #[test]
+    fn empty_facts_and_entities_spend_the_budget() {
+        let mut f = Fact::statement(1, "x", "p", DAY, TrustTier::L2Verified);
+        for s in [&mut f.text, &mut f.normalized, &mut f.source_pack, &mut f.title] {
+            s.clear();
+        }
+        (f.subject, f.predicate, f.object, f.slot_key, f.domain) = (None, None, None, None, None);
+        f.entities = vec![Entity { kind: ENTITY_KINDS[0].0, text: String::new() }];
+        let mut w = Writer::default();
+        w.fact(&f);
+        let read = |budget| Reader { rest: &w.out, arena: "", budget }.fact();
+        assert_eq!(w.decoded, FACT_COST + ENTITY_COST);
+        assert!(read(w.decoded).is_some() && read(w.decoded - 1).is_none());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn oversized_lengths_are_reported_not_panicked() {
+        let mut w = Writer::default();
+        w.len(u32::MAX as usize);
+        assert!(!w.overflow);
+        w.len(u32::MAX as usize + 1);
+        assert!(w.finish().is_none());
     }
 
     #[test]

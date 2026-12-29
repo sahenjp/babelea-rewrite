@@ -16,7 +16,12 @@ const STOP: &[&str] = &[
 ];
 
 /// Half-width katakana from U+FF66 to U+FF9D, in code point order.
-const HALF_KANA: &str = "ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
+const HALF_KANA: [char; 56] = [
+    'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー', 'ア', 'イ', 'ウ', 'エ', 'オ',
+    'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ',
+    'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ',
+    'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン',
+];
 
 fn is_kana(c: char) -> bool {
     matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | 'ー' | '\u{ff66}'..='\u{ff9f}')
@@ -39,7 +44,7 @@ fn to_katakana(word: &str) -> Vec<char> {
     for c in word.chars() {
         match c {
             '\u{3041}'..='\u{3096}' => out.extend(char::from_u32(c as u32 + 0x60)),
-            '\u{ff66}'..='\u{ff9d}' => out.extend(HALF_KANA.chars().nth(c as usize - 0xff66)),
+            '\u{ff66}'..='\u{ff9d}' => out.push(HALF_KANA[c as usize - 0xff66]),
             // Voiced marks follow their base in half-width text.
             // A mark on an unvoiceable base is dropped.
             '\u{ff9e}' | '\u{ff9f}' => {
@@ -387,6 +392,8 @@ mod tests {
         assert_eq!(fold("ｶﾞﾊﾞﾊﾟｳﾞﾂﾞ"), "ガバパヴヅ");
         assert_eq!(fold("ｱﾞｶﾟｯﾞﾅﾞｳﾟ"), "アカッナウ");
         assert_eq!(fold("ﾞｱ"), "ア");
+        assert_eq!(fold("ｦﾝ"), "ヲン");
+        assert_eq!(to_katakana(&('\u{ff66}'..='\u{ff9d}').collect::<String>()).as_slice(), &HALF_KANA);
     }
 
     #[test]
