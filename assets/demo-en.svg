@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 286" role="img" aria-label="bab CLI demo: index files, add a dated note, and retrieve cited passages within a token budget">
+  <defs>
+    <clipPath id="term-clip-en">
+      <rect x="0.5" y="0.5" width="679" height="285" rx="8"/>
+    </clipPath>
+  </defs>
+  <rect x="0.5" y="0.5" width="679" height="285" rx="8" fill="#0f1217" stroke="#2d333b" stroke-width="1"/>
+  <g clip-path="url(#term-clip-en)">
+    <rect x="0" y="0" width="680" height="36" fill="#161b22"/>
+  </g>
+  <line x1="0.5" y1="36.5" x2="679.5" y2="36.5" stroke="#2d333b" stroke-width="1"/>
+  <text x="20" y="23" font-size="12.5" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#8b949e">bab — retrieval memory</text>
+  <text x="660" y="23" text-anchor="end" font-size="11.5" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#2dd4bf">pure rust · 0 crates</text>
+
+  <text x="24" y="66" font-size="13" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#6e7681"># index docs and save a dated memory</text>
+  <text x="24" y="92" font-size="14" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" xml:space="preserve"><tspan fill="#2dd4bf" font-weight="700">$</tspan><tspan fill="#e6edf3"> bab build notes.bab ./notes --ext md,txt</tspan></text>
+  <text x="24" y="116" font-size="14" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" xml:space="preserve"><tspan fill="#2dd4bf" font-weight="700">$</tspan><tspan fill="#e6edf3"> bab add memory.bab "Deploy keys rotate every Friday at 09:00 UTC."</tspan></text>
+
+  <line x1="24" y1="136.5" x2="656" y2="136.5" stroke="#21262d" stroke-width="1"/>
+
+  <text x="24" y="164" font-size="13" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#6e7681"># query across stores within a strict token budget</text>
+  <text x="24" y="190" font-size="11.4" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" xml:space="preserve"><tspan fill="#2dd4bf" font-weight="700">$</tspan><tspan fill="#e6edf3"> bab query memory.bab "when do deploy keys rotate?" --budget 256 --mount notes=notes.bab</tspan></text>
+
+  <text x="24" y="220" font-size="13.5" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" xml:space="preserve"><tspan fill="#38bdf8">[#1 2026-12-25]</tspan><tspan fill="#e6edf3"> Deploy keys rotate every Friday at 09:00 UTC.</tspan></text>
+  <text x="24" y="244" font-size="13.5" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" xml:space="preserve"><tspan fill="#38bdf8">[notes/ops.md:12]</tspan><tspan fill="#8b949e"> Key rotation checklist and rollback procedure.</tspan></text>
+  <text x="24" y="268" font-size="12" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#6e7681">cited sources · quarantined directives filtered · 18 MCP tools via `bab serve`</text>
+</svg>

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 184" role="img" aria-label="Core capabilities: Token-budgeted retrieval, Temporal and span memory, Verifiable proofs and MCP">
+  <defs>
+    <clipPath id="ce1"><rect x="0.5" y="0.5" width="280" height="183" rx="8"/></clipPath>
+    <clipPath id="ce2"><rect x="300.5" y="0.5" width="280" height="183" rx="8"/></clipPath>
+    <clipPath id="ce3"><rect x="600.5" y="0.5" width="279" height="183" rx="8"/></clipPath>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="280" height="183" rx="8" fill="#0f1217" stroke="#2d333b" stroke-width="1"/>
+  <g clip-path="url(#ce1)"><rect x="0" y="0" width="281" height="3" fill="#2dd4bf"/></g>
+  <text x="20" y="34" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="1.8" fill="#2dd4bf">01 · RETRIEVAL</text>
+  <text x="20" y="64" font-size="17" font-weight="700" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#f0f6fc">Strict Token Budgets</text>
+  <text x="20" y="92" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">Zero external crates, no embeddings.</text>
+  <text x="20" y="112" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">Counts tokens with an o200k filter</text>
+  <text x="20" y="132" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">and returns cited passages only.</text>
+  <text x="20" y="164" font-size="11.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" fill="#6e7681">AVX2 · NEON · mmap · CRC-32C</text>
+
+  <rect x="300.5" y="0.5" width="280" height="183" rx="8" fill="#0f1217" stroke="#2d333b" stroke-width="1"/>
+  <g clip-path="url(#ce2)"><rect x="300" y="0" width="281" height="3" fill="#38bdf8"/></g>
+  <text x="320" y="34" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="1.8" fill="#38bdf8">02 · COGNITIVE MEMORY</text>
+  <text x="320" y="64" font-size="17" font-weight="700" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#f0f6fc">Temporal &amp; Span Memory</text>
+  <text x="320" y="92" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">ChronoResonance resolves relative</text>
+  <text x="320" y="112" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">dates; SpanMDL cites exact source</text>
+  <text x="320" y="132" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">byte spans, with KV deltas &amp; what-if.</text>
+  <text x="320" y="164" font-size="11.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" fill="#6e7681">chrono_pack · span_search · what-if</text>
+
+  <rect x="600.5" y="0.5" width="279" height="183" rx="8" fill="#0f1217" stroke="#2d333b" stroke-width="1"/>
+  <g clip-path="url(#ce3)"><rect x="600" y="0" width="280" height="3" fill="#818cf8"/></g>
+  <text x="620" y="34" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="1.8" fill="#818cf8">03 · TRUST &amp; MCP</text>
+  <text x="620" y="64" font-size="17" font-weight="700" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#f0f6fc">Quarantine, Proofs &amp; MCP</text>
+  <text x="620" y="92" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">Filters prompt-injection directives,</text>
+  <text x="620" y="112" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">issues SHA-256 Merkle proofs, and</text>
+  <text x="620" y="132" font-size="12.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#8b949e">serves 18 MCP tools + C11 ABI.</text>
+  <text x="620" y="164" font-size="11.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" fill="#6e7681">SHA-NI · .bproof · C11 · wasm32</text>
+</svg>
