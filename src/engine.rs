@@ -725,7 +725,7 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         if let Some(id) = corrected.filter(|_| published) {
             self.state.forget_turns(store, id)?;
         }
-        if self.state.config.auto_compact.is_some_and(|n| n > 0 && store.views()[1].seg.len() >= n) {
+        if self.state.config.auto_compact.is_some_and(|n| n > 0 && store.delta_len() >= n) {
             store.compact(&mut log)?;
             self.state.revision = store.revision();
         }

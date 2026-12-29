@@ -318,14 +318,68 @@ fn key(s: &[char]) -> u128 {
     s.iter().fold(0u128, |k, &c| (k << 21) | c as u128) << 3 | s.len() as u128
 }
 
+/// Distinct-char set: inline 128-bit ASCII mask, lazy BMP bitset, and supplementary set.
+#[derive(Clone, Debug, Default)]
+struct Alphabet {
+    ascii: [u64; 2],
+    /// 1024 words, allocated only if a non-ASCII BMP char arrives.
+    bmp: Vec<u64>,
+    other: FxSet<char>,
+    count: usize,
+}
+
+impl Alphabet {
+    #[inline]
+    fn insert(&mut self, c: char) {
+        let cp = c as u32;
+        if cp < 128 {
+            let word = &mut self.ascii[(cp >> 6) as usize];
+            let bit = 1u64 << (cp & 63);
+            if *word & bit == 0 {
+                *word |= bit;
+                self.count += 1;
+            }
+        } else if cp <= 0xFFFF {
+            if self.bmp.is_empty() {
+                self.bmp.resize(1024, 0);
+            }
+            let word = &mut self.bmp[(cp >> 6) as usize];
+            let bit = 1u64 << (cp & 63);
+            if *word & bit == 0 {
+                *word |= bit;
+                self.count += 1;
+            }
+        } else if self.other.insert(c) {
+            self.count += 1;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, c: char) -> bool {
+        let cp = c as u32;
+        if cp < 128 {
+            self.ascii[(cp >> 6) as usize] & (1u64 << (cp & 63)) != 0
+        } else if cp <= 0xFFFF {
+            self.bmp.get((cp >> 6) as usize).is_some_and(|w| w & (1 << (cp & 63)) != 0)
+        } else {
+            self.other.contains(&c)
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+}
+
 /// Online order-3 character model with additive smoothing and context backoff.
 #[derive(Clone, Debug, Default)]
 struct SurprisalModel {
-    /// Keyed by context.
+    /// Keyed by non-empty context (order 1..=3); order-0 total equals `chars`.
     totals: FxMap<u128, u32>,
     /// Keyed by context followed by one char.
     grams: FxMap<u128, u32>,
-    alphabet: FxSet<char>,
+    alphabet: Alphabet,
     chars: usize,
 }
 
@@ -334,11 +388,11 @@ impl SurprisalModel {
         for (i, &c) in s.iter().enumerate() {
             self.alphabet.insert(c);
             let cu = c as u128;
+            // Order 0: total is tracked by `self.chars`, avoiding one map probe per char.
+            *self.grams.entry((cu << 3) | 1).or_default() += 1;
             let mut ctx = 0u128;
-            for order in 0..=i.min(3) {
-                if order > 0 {
-                    ctx |= (s[i - order] as u128) << (21 * (order - 1));
-                }
+            for order in 1..=i.min(3) {
+                ctx |= (s[i - order] as u128) << (21 * (order - 1));
                 let total_k = (ctx << 3) | order as u128;
                 let gram_k = (((ctx << 21) | cu) << 3) | (order + 1) as u128;
                 *self.totals.entry(total_k).or_default() += 1;
@@ -351,11 +405,15 @@ impl SurprisalModel {
     /// Bits needed for `s[i]` given up to three preceding chars.
     fn bits(&self, s: &[char], i: usize) -> f64 {
         let v = self.alphabet.len() as f64 + 1.0;
-        for order in (0..=i.min(3)).rev() {
+        for order in (1..=i.min(3)).rev() {
             if let Some(&total) = self.totals.get(&key(&s[i - order..i])) {
                 let n = self.grams.get(&key(&s[i - order..=i])).copied().unwrap_or(0);
                 return -((n as f64 + SMOOTHING) / (total as f64 + SMOOTHING * v)).log2();
             }
+        }
+        if self.chars > 0 {
+            let n = self.grams.get(&key(&s[i..=i])).copied().unwrap_or(0);
+            return -((n as f64 + SMOOTHING) / (self.chars as f64 + SMOOTHING * v)).log2();
         }
         v.log2()
     }
@@ -1080,7 +1138,7 @@ impl SpanIndex {
         if chars.windows(2).any(|w| self.model.grams.contains_key(&key(w))) {
             return 2;
         }
-        usize::from(chars.iter().any(|c| self.model.alphabet.contains(c)))
+        usize::from(chars.iter().any(|&c| self.model.alphabet.contains(c)))
     }
 
     #[cfg(test)]
@@ -1415,5 +1473,93 @@ mod tests {
         assert!(!pack.spans.is_empty());
         assert!(pack.total_tokens <= 120);
         assert_eq!(fit_tokens(pack.packed.as_bytes(), 120), (pack.packed.len(), pack.total_tokens));
+    }
+
+    #[test]
+    fn alphabet_counts_bmp_and_supplementary_planes_once() {
+        let mut a = Alphabet::default();
+        for c in "abΔ漢カ🎉🎊𠮷".chars() {
+            a.insert(c);
+        }
+        a.insert('a');
+        a.insert('🎉');
+        a.insert('𠮷');
+        assert_eq!(a.len(), 8);
+        for c in "abΔ漢カ🎉🎊𠮷".chars() {
+            assert!(a.contains(c), "{c}");
+        }
+        assert!(!a.contains('z') && !a.contains('🚀'));
+        let empty = Alphabet::default();
+        assert_eq!(empty.len(), 0);
+        assert!(!empty.contains('a') && !empty.contains('🎉'));
+    }
+
+    /// `bits` priced by the flat tables must equal a plain-HashMap model.
+    #[test]
+    fn model_bits_match_a_hashmap_reference() {
+        let texts = [
+            "ASCII text with repeated words and repeated words",
+            "日本語のテキストです。東京と大阪。",
+            "🎉 emoji 🎊 mix 🚀 with 絵文字 and 🎉 again 🎉",
+            "",
+            "mixed 混在 αβγ テスト test",
+            "aaaa",
+        ];
+        for text in texts {
+            let mut m = SurprisalModel::default();
+            let mut totals: HashMap<u128, u32> = HashMap::new();
+            let mut grams: HashMap<u128, u32> = HashMap::new();
+            let mut alphabet: HashSet<char> = HashSet::new();
+            let chars: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+            for (i, &c) in chars.iter().enumerate() {
+                alphabet.insert(c);
+                let cu = c as u128;
+                let mut ctx = 0u128;
+                for order in 0..=i.min(3) {
+                    if order > 0 {
+                        ctx |= (chars[i - order] as u128) << (21 * (order - 1));
+                    }
+                    *totals.entry((ctx << 3) | order as u128).or_default() += 1;
+                    *grams.entry((((ctx << 21) | cu) << 3) | (order + 1) as u128).or_default() += 1;
+                }
+            }
+            m.learn(&chars);
+            assert_eq!(m.alphabet.len(), alphabet.len());
+            let v = alphabet.len() as f64 + 1.0;
+            for i in 0..chars.len() {
+                let want = (0..=i.min(3)).rev().find_map(|order| {
+                    totals
+                        .get(&key(&chars[i - order..i]))
+                        .map(|&total| -((grams.get(&key(&chars[i - order..=i])).copied().unwrap_or(0) as f64 + SMOOTHING)
+                            / (total as f64 + SMOOTHING * v))
+                            .log2())
+                });
+                let want = want.unwrap_or(v.log2());
+                assert_eq!(m.bits(&chars, i), want, "{text} at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn emoji_and_empty_inputs_stay_byte_exact() {
+        let mut ix = index();
+        ix.push(SpanRecord::new("emoji", "The 🎉 gateway party starts at nine 🎊 tonight."));
+        ix.push(SpanRecord::new("blank", ""));
+        let pack = ix.search(&SpanQuery::new("gateway party tonight", 200));
+        assert_ne!(pack.coverage.verdict, Verdict::Abstain, "{:?}", pack.coverage);
+        assert!(pack.spans.iter().any(|s| s.record_id == "emoji"));
+        for s in &pack.spans {
+            let record = ix.record(s.record_index).unwrap();
+            assert_eq!(s.text, record.text[s.bytes.clone()]);
+        }
+        let none = ix.search(&SpanQuery::new("", 100));
+        assert_eq!(none.coverage.verdict, Verdict::Abstain);
+        assert!(none.spans.is_empty() && none.packed.is_empty());
+        let pack = ix.search(&SpanQuery::new("本番環境のリージョンはどこ？", 200));
+        assert_ne!(pack.coverage.verdict, Verdict::Abstain, "{:?}", pack.coverage);
+        for s in &pack.spans {
+            let record = ix.record(s.record_index).unwrap();
+            assert_eq!(s.text, record.text[s.bytes.clone()]);
+        }
     }
 }

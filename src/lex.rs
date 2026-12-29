@@ -1063,106 +1063,118 @@ fn known(h: u64) -> bool {
     known_mixed(vocab_hash(h))
 }
 
-/// Counts tokens of the longest prefix within `limit`, close to but not exactly o200k_base.
+/// Computes `(step_len, cost)` for the single token starting at `i`.
 ///
-/// Returns `(prefix_len, used)`; the prefix ends on a character boundary and
-/// splits an ASCII word only if the text has no earlier break.
-pub fn fit_tokens(text: &[u8], limit: u32) -> (usize, u32) {
+/// `hashes` is scratch space owned by the caller so it is not zeroed per step.
+#[inline(always)]
+fn step(text: &[u8], i: usize, hashes: &mut [u64; TOKEN_MAX]) -> (usize, u32) {
+    let n = text.len();
+    let end = i + (n - i).min(TOKEN_MAX);
+    if text[i] < 0x80 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut k = 0usize;
+        let mut j = i;
+        let mut hit_non_ascii = false;
+        while j < end {
+            let b = text[j];
+            if b >= 0x80 {
+                hit_non_ascii = true;
+                break;
+            }
+            h = (h ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            hashes[k] = h;
+            k += 1;
+            j += 1;
+            if j < n && text[j] == b' ' && b != b' ' {
+                break;
+            }
+        }
+        if !hit_non_ascii {
+            // Pure ASCII run: probing longest-first with prefetch overlaps L2/L3 misses.
+            let mut best = i + 1;
+            if k > 1 {
+                let mut m = k - 1;
+                let mut cur = vocab_hash(hashes[m]);
+                let mut next = if m > 1 { vocab_hash(hashes[m - 1]) } else { 0 };
+                if m > 1 {
+                    prefetch_vocab(next);
+                }
+                loop {
+                    if m > 2 {
+                        prefetch_vocab(vocab_hash(hashes[m - 2]));
+                    }
+                    if known_mixed(cur) {
+                        best = i + m + 1;
+                        break;
+                    }
+                    if m <= 1 {
+                        break;
+                    }
+                    m -= 1;
+                    cur = next;
+                    if m > 1 {
+                        next = vocab_hash(hashes[m - 1]);
+                    }
+                }
+            }
+            return (best - i, 1);
+        }
+    }
+    let (mut best, mut misses, mut j) = (i, 0, i);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    while j < end {
+        h = (h ^ text[j] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        j += 1;
+        if j == n || text[j] & 0xc0 != 0x80 {
+            if known(h) {
+                (best, misses) = (j, 0);
+            } else if text[j - 1] >= 0x80 {
+                // Non-ASCII tokens are short; each extra probe risks a long false match.
+                misses += 1;
+                if misses == 2 {
+                    break;
+                }
+            }
+        }
+        // No token has a space after another character.
+        if j < n && text[j] == b' ' && text[j - 1] != b' ' {
+            break;
+        }
+    }
+    let mut cost = 1;
+    if best == i {
+        // A character outside the vocabulary is spelled with byte tokens.
+        let cl = decode(text, i).1;
+        best = i + cl;
+        cost = if cl > 2 { cl as u32 - 1 } else { cl as u32 };
+    }
+    (best - i, cost)
+}
+
+fn fit<const MEMO: bool>(text: &[u8], limit: u32, memo: &mut [u16]) -> (usize, u32) {
     let n = text.len();
     let (mut i, mut used) = (0, 0);
     let mut hashes = [0u64; TOKEN_MAX];
     // Longest match against the vocabulary tracks real BPE closely.
     while i < n {
-        if text[i] < 0x80 {
-            let end = i + (n - i).min(TOKEN_MAX);
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            let mut k = 0usize;
-            let mut j = i;
-            let mut hit_non_ascii = false;
-            while j < end {
-                let b = text[j];
-                if b >= 0x80 {
-                    hit_non_ascii = true;
-                    break;
-                }
-                h = (h ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                hashes[k] = h;
-                k += 1;
-                j += 1;
-                if j < n && text[j] == b' ' && b != b' ' {
-                    break;
-                }
+        let (step_len, cost) = if MEMO {
+            let entry = memo[i];
+            if entry != 0 {
+                ((entry >> 8) as usize, (entry & 0xff) as u32)
+            } else {
+                let res = step(text, i, &mut hashes);
+                debug_assert!(res.0 > 0 && res.0 <= u8::MAX as usize && res.1 > 0 && res.1 <= u8::MAX as u32);
+                memo[i] = ((res.0 as u16) << 8) | res.1 as u16;
+                res
             }
-            if !hit_non_ascii {
-                // Pure ASCII run: probing longest-first with prefetch overlaps L2/L3 misses.
-                let mut best = i + 1;
-                if k > 1 {
-                    let mut m = k - 1;
-                    let mut cur = vocab_hash(hashes[m]);
-                    let mut next = if m > 1 { vocab_hash(hashes[m - 1]) } else { 0 };
-                    if m > 1 {
-                        prefetch_vocab(next);
-                    }
-                    loop {
-                        if m > 2 {
-                            prefetch_vocab(vocab_hash(hashes[m - 2]));
-                        }
-                        if known_mixed(cur) {
-                            best = i + m + 1;
-                            break;
-                        }
-                        if m <= 1 {
-                            break;
-                        }
-                        m -= 1;
-                        cur = next;
-                        if m > 1 {
-                            next = vocab_hash(hashes[m - 1]);
-                        }
-                    }
-                }
-                if 1 > limit - used {
-                    break;
-                }
-                used += 1;
-                i = best;
-                continue;
-            }
-        }
-        let end = i + (n - i).min(TOKEN_MAX);
-        let (mut best, mut misses, mut j) = (i, 0, i);
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        while j < end {
-            h = (h ^ text[j] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            j += 1;
-            if j == n || text[j] & 0xc0 != 0x80 {
-                if known(h) {
-                    (best, misses) = (j, 0);
-                } else if text[j - 1] >= 0x80 {
-                    // Non-ASCII tokens are short; each extra probe risks a long false match.
-                    misses += 1;
-                    if misses == 2 {
-                        break;
-                    }
-                }
-            }
-            // No token has a space after another character.
-            if j < n && text[j] == b' ' && text[j - 1] != b' ' {
-                break;
-            }
-        }
-        let mut cost = 1;
-        if best == i {
-            // A character outside the vocabulary is spelled with byte tokens.
-            let cl = decode(text, i).1;
-            best = i + cl;
-            cost = if cl > 2 { cl as u32 - 1 } else { cl as u32 };
-        }
+        } else {
+            step(text, i, &mut hashes)
+        };
         if cost > limit - used {
             break;
         }
         used += cost;
-        i = best;
+        i += step_len;
     }
     if i < n {
         let mut cut = i;
@@ -1177,6 +1189,23 @@ pub fn fit_tokens(text: &[u8], limit: u32) -> (usize, u32) {
         }
     }
     (i, used)
+}
+
+/// Counts tokens of the longest prefix within `limit`, close to but not exactly o200k_base.
+///
+/// Returns `(prefix_len, used)`; the prefix ends on a character boundary and
+/// splits an ASCII word only if the text has no earlier break.
+pub fn fit_tokens(text: &[u8], limit: u32) -> (usize, u32) {
+    fit::<false>(text, limit, &mut [])
+}
+
+/// Like [`fit_tokens`], caching `(step_len << 8) | cost` per byte offset in `memo`.
+pub(crate) fn fit_tokens_memo(text: &[u8], limit: u32, memo: &mut [u16]) -> (usize, u32) {
+    if memo.len() >= text.len() {
+        fit::<true>(text, limit, &mut memo[..text.len()])
+    } else {
+        fit::<false>(text, limit, &mut [])
+    }
 }
 
 #[cfg(test)]
@@ -1314,6 +1343,40 @@ mod tests {
             let cut = fit_tokens(s.as_bytes(), lim).0;
             assert!(s.is_char_boundary(cut));
             assert!(!s[..cut].ends_with("gla") && !s[..cut].ends_with(' '), "{lim}");
+        }
+    }
+
+    #[test]
+    fn fit_tokens_memo_matches_fit_tokens() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"Hello, world! This is an ASCII test with supercalifragilisticexpialidocious words.   ",
+            "日本語のテキストと英語と絵文字 🎄🚀✨ の混在テスト。本番環境は東京リージョンで動いている。".as_bytes(),
+            b"glaucophyte chloroplast fn getUserById(id: u64) -> Option<Result<(), Error>>",
+            b"\xff\xfe invalid \x80\xc0 utf8 \xe3\x81 and ascii boundary1234567890 \xf0\x9f\x8e\x84 tail",
+        ];
+        for &text in samples {
+            let mut memo = vec![0u16; text.len()];
+            let mut short_memo = vec![0u16; text.len().saturating_sub(1)];
+            for limit in 0..=500 {
+                // Full pass populates the memo, then overlapping suffixes reuse it.
+                let want = fit_tokens(text, limit);
+                assert_eq!(fit_tokens_memo(text, limit, &mut memo), want, "limit={limit}");
+                assert_eq!(fit_tokens_memo(text, limit, &mut memo), want, "cached limit={limit}");
+                if !text.is_empty() {
+                    assert_eq!(fit_tokens_memo(text, limit, &mut short_memo), want, "short memo limit={limit}");
+                }
+            }
+            for start in (0..text.len()).step_by(3) {
+                for limit in [0, 1, 2, 5, 13, 37, 160, 500] {
+                    assert_eq!(
+                        fit_tokens_memo(&text[start..], limit, &mut memo[start..]),
+                        fit_tokens(&text[start..], limit),
+                        "start={start} limit={limit}"
+                    );
+                }
+            }
         }
     }
 

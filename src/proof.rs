@@ -9,6 +9,7 @@
 //! (page u32, depth u8, depth * 32 bytes) per cited page, then SHA-256 of all that.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 pub const PAGE_BYTES: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"BPRF\x00\x01\x00\x00";
@@ -27,6 +28,8 @@ const K: [u32; 64] = [
     0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
     0xc67178f2,
 ];
+
+const IV: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
 fn compress_scalar(h: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
@@ -58,8 +61,39 @@ fn compress_blocks_scalar(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     blocks.iter().for_each(|b| compress_scalar(h, b));
 }
 
+/// Compresses two equally long block runs into two states.
+type Compress2 = fn(&mut [[u32; 8]; 2], [&[[u8; 64]]; 2]);
+
 /// Picks SHA instructions when this CPU has them.
 fn compressor() -> Compress {
+    static COMPRESS: OnceLock<Compress> = OnceLock::new();
+    *COMPRESS.get_or_init(detect_compressor)
+}
+
+/// Returns the interleaved kernel, if this CPU has SHA instructions.
+fn compressor2() -> Option<Compress2> {
+    static COMPRESS2: OnceLock<Option<Compress2>> = OnceLock::new();
+    *COMPRESS2.get_or_init(detect_compressor2)
+}
+
+fn detect_compressor2() -> Option<Compress2> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha")
+        && std::arch::is_x86_feature_detected!("ssse3")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+    {
+        // SAFETY: this closure is only handed out after all three features were detected.
+        return Some(|h, b| unsafe { compress2_shani(h, b) });
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: this closure is only handed out after SHA-2 was detected.
+        return Some(|h, b| unsafe { compress2_armv8(h, b) });
+    }
+    None
+}
+
+fn detect_compressor() -> Compress {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sha")
         && std::arch::is_x86_feature_detected!("ssse3")
@@ -76,51 +110,130 @@ fn compressor() -> Compress {
     compress_blocks_scalar
 }
 
+/// Loads the state as ABEF and CDGH, the order the round instruction takes.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "sha,ssse3,sse4.1")]
-unsafe fn compress_shani(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+fn load_state_shani(h: &[u32; 8]) -> [std::arch::x86_64::__m128i; 2] {
     use std::arch::x86_64::*;
-    // Reverses the bytes of each 32-bit word: message words are big-endian.
-    let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
     // SAFETY: `h` holds eight words, loaded as two unaligned halves.
     let (dcba, hgfe) = unsafe { (_mm_loadu_si128(h.as_ptr().cast()), _mm_loadu_si128(h.as_ptr().add(4).cast())) };
-    // The round instruction takes the state as ABEF and CDGH.
     let cdab = _mm_shuffle_epi32::<0xb1>(dcba);
     let efgh = _mm_shuffle_epi32::<0x1b>(hgfe);
-    let mut abef = _mm_alignr_epi8::<8>(cdab, efgh);
-    let mut cdgh = _mm_blend_epi16::<0xf0>(efgh, cdab);
-    for block in blocks {
-        let (abef0, cdgh0) = (abef, cdgh);
-        // SAFETY: offsets 0, 16, 32 and 48 each leave 16 bytes inside the block.
-        let mut w: [__m128i; 4] = std::array::from_fn(|i| unsafe {
-            _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().add(16 * i).cast()), swap)
-        });
-        // Sixteen groups of four rounds; `w` is a ring of the last sixteen schedule words.
-        for i in 0..16 {
-            if i >= 4 {
-                let [a, b, c, d] = [w[i % 4], w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]];
-                let sum = _mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8::<4>(d, c));
-                w[i % 4] = _mm_sha256msg2_epu32(sum, d);
-            }
-            // SAFETY: `i < 16`, so four constants remain at `4 * i`.
-            let k = unsafe { _mm_loadu_si128(K.as_ptr().add(4 * i).cast()) };
-            let wk = _mm_add_epi32(w[i % 4], k);
-            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
-            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32::<0x0e>(wk));
-        }
-        abef = _mm_add_epi32(abef, abef0);
-        cdgh = _mm_add_epi32(cdgh, cdgh0);
-    }
+    [_mm_alignr_epi8::<8>(cdab, efgh), _mm_blend_epi16::<0xf0>(efgh, cdab)]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+fn store_state_shani(h: &mut [u32; 8], [abef, cdgh]: [std::arch::x86_64::__m128i; 2]) {
+    use std::arch::x86_64::*;
     let feba = _mm_shuffle_epi32::<0x1b>(abef);
     let dchg = _mm_shuffle_epi32::<0xb1>(cdgh);
-    // SAFETY: as for the loads.
+    // SAFETY: `h` holds eight words, stored as two unaligned halves.
     unsafe {
         _mm_storeu_si128(h.as_mut_ptr().cast(), _mm_blend_epi16::<0xf0>(feba, dchg));
         _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), _mm_alignr_epi8::<8>(dchg, feba));
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+fn load_block_shani(block: &[u8; 64]) -> [std::arch::x86_64::__m128i; 4] {
+    use std::arch::x86_64::*;
+    // Reverses the bytes of each 32-bit word: message words are big-endian.
+    let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+    // SAFETY: offsets 0, 16, 32 and 48 each leave 16 bytes inside the block.
+    std::array::from_fn(|i| unsafe { _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().add(16 * i).cast()), swap) })
+}
+
+/// Returns schedule plus round constants for group `i < 16`; `w` is a ring of 16 words.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+fn schedule_shani(w: &mut [std::arch::x86_64::__m128i; 4], i: usize) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    if i >= 4 {
+        let [a, b, c, d] = [w[i % 4], w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]];
+        let sum = _mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8::<4>(d, c));
+        w[i % 4] = _mm_sha256msg2_epu32(sum, d);
+    }
+    let k: &[u32] = &K[4 * i..4 * i + 4];
+    // SAFETY: `k` holds four words.
+    _mm_add_epi32(w[i % 4], unsafe { _mm_loadu_si128(k.as_ptr().cast()) })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+unsafe fn compress_shani(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    use std::arch::x86_64::*;
+    let [mut abef, mut cdgh] = load_state_shani(h);
+    for block in blocks {
+        let (abef0, cdgh0) = (abef, cdgh);
+        let mut w = load_block_shani(block);
+        for i in 0..16 {
+            let wk = schedule_shani(&mut w, i);
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32::<0x0e>(wk));
+        }
+        abef = _mm_add_epi32(abef, abef0);
+        cdgh = _mm_add_epi32(cdgh, cdgh0);
+    }
+    store_state_shani(h, [abef, cdgh]);
+}
+
+/// Runs two streams in lockstep, so one hides the round latency of the other.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+unsafe fn compress2_shani(h: &mut [[u32; 8]; 2], blocks: [&[[u8; 64]]; 2]) {
+    use std::arch::x86_64::*;
+    let [mut abef0, mut cdgh0] = load_state_shani(&h[0]);
+    let [mut abef1, mut cdgh1] = load_state_shani(&h[1]);
+    for (block0, block1) in blocks[0].iter().zip(blocks[1]) {
+        let saved = [abef0, cdgh0, abef1, cdgh1];
+        let (mut w0, mut w1) = (load_block_shani(block0), load_block_shani(block1));
+        for i in 0..16 {
+            let (wk0, wk1) = (schedule_shani(&mut w0, i), schedule_shani(&mut w1, i));
+            cdgh0 = _mm_sha256rnds2_epu32(cdgh0, abef0, wk0);
+            cdgh1 = _mm_sha256rnds2_epu32(cdgh1, abef1, wk1);
+            abef0 = _mm_sha256rnds2_epu32(abef0, cdgh0, _mm_shuffle_epi32::<0x0e>(wk0));
+            abef1 = _mm_sha256rnds2_epu32(abef1, cdgh1, _mm_shuffle_epi32::<0x0e>(wk1));
+        }
+        abef0 = _mm_add_epi32(abef0, saved[0]);
+        cdgh0 = _mm_add_epi32(cdgh0, saved[1]);
+        abef1 = _mm_add_epi32(abef1, saved[2]);
+        cdgh1 = _mm_add_epi32(cdgh1, saved[3]);
+    }
+    store_state_shani(&mut h[0], [abef0, cdgh0]);
+    store_state_shani(&mut h[1], [abef1, cdgh1]);
+}
+
 // Byte-reversing the message words is correct only on little-endian.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+#[target_feature(enable = "neon,sha2")]
+fn load_block_armv8(block: &[u8; 64]) -> [std::arch::aarch64::uint32x4_t; 4] {
+    use std::arch::aarch64::*;
+    // SAFETY: offsets 0, 16, 32 and 48 each leave 16 bytes inside the block.
+    std::array::from_fn(|i| unsafe { vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16 * i)))) })
+}
+
+/// Returns schedule plus round constants for group `i < 16`; `w` is a ring of 16 words.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+#[target_feature(enable = "neon,sha2")]
+fn schedule_armv8(w: &mut [std::arch::aarch64::uint32x4_t; 4], i: usize) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    if i >= 4 {
+        let [a, b, c, d] = [w[i % 4], w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]];
+        w[i % 4] = vsha256su1q_u32(vsha256su0q_u32(a, b), c, d);
+    }
+    let k: &[u32] = &K[4 * i..4 * i + 4];
+    // SAFETY: `k` holds four words.
+    vaddq_u32(w[i % 4], unsafe { vld1q_u32(k.as_ptr()) })
+}
+
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon,sha2")]
 unsafe fn compress_armv8(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
@@ -129,17 +242,9 @@ unsafe fn compress_armv8(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     let (mut abcd, mut efgh) = unsafe { (vld1q_u32(h.as_ptr()), vld1q_u32(h.as_ptr().add(4))) };
     for block in blocks {
         let (abcd0, efgh0) = (abcd, efgh);
-        // SAFETY: offsets 0, 16, 32 and 48 each leave 16 bytes inside the block.
-        let mut w: [uint32x4_t; 4] =
-            std::array::from_fn(|i| unsafe { vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16 * i)))) });
-        // Sixteen groups of four rounds; `w` is a ring of the last sixteen schedule words.
+        let mut w = load_block_armv8(block);
         for i in 0..16 {
-            if i >= 4 {
-                let [a, b, c, d] = [w[i % 4], w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]];
-                w[i % 4] = vsha256su1q_u32(vsha256su0q_u32(a, b), c, d);
-            }
-            // SAFETY: `i < 16`, so four constants remain at `4 * i`.
-            let wk = vaddq_u32(w[i % 4], unsafe { vld1q_u32(K.as_ptr().add(4 * i)) });
+            let wk = schedule_armv8(&mut w, i);
             let prev = abcd;
             abcd = vsha256hq_u32(abcd, efgh, wk);
             efgh = vsha256h2q_u32(efgh, prev, wk);
@@ -154,13 +259,45 @@ unsafe fn compress_armv8(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     }
 }
 
+/// Runs two streams in lockstep, so one hides the round latency of the other.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon,sha2")]
+unsafe fn compress2_armv8(h: &mut [[u32; 8]; 2], blocks: [&[[u8; 64]]; 2]) {
+    use std::arch::aarch64::*;
+    // SAFETY: each state holds eight words, loaded as two halves.
+    let load = |h: &[u32; 8]| unsafe { (vld1q_u32(h.as_ptr()), vld1q_u32(h.as_ptr().add(4))) };
+    let ((mut abcd0, mut efgh0), (mut abcd1, mut efgh1)) = (load(&h[0]), load(&h[1]));
+    for (block0, block1) in blocks[0].iter().zip(blocks[1]) {
+        let saved = [abcd0, efgh0, abcd1, efgh1];
+        let (mut w0, mut w1) = (load_block_armv8(block0), load_block_armv8(block1));
+        for i in 0..16 {
+            let (wk0, wk1) = (schedule_armv8(&mut w0, i), schedule_armv8(&mut w1, i));
+            let (prev0, prev1) = (abcd0, abcd1);
+            abcd0 = vsha256hq_u32(abcd0, efgh0, wk0);
+            abcd1 = vsha256hq_u32(abcd1, efgh1, wk1);
+            efgh0 = vsha256h2q_u32(efgh0, prev0, wk0);
+            efgh1 = vsha256h2q_u32(efgh1, prev1, wk1);
+        }
+        abcd0 = vaddq_u32(abcd0, saved[0]);
+        efgh0 = vaddq_u32(efgh0, saved[1]);
+        abcd1 = vaddq_u32(abcd1, saved[2]);
+        efgh1 = vaddq_u32(efgh1, saved[3]);
+    }
+    for (h, (abcd, efgh)) in h.iter_mut().zip([(abcd0, efgh0), (abcd1, efgh1)]) {
+        // SAFETY: as for the loads.
+        unsafe {
+            vst1q_u32(h.as_mut_ptr(), abcd);
+            vst1q_u32(h.as_mut_ptr().add(4), efgh);
+        }
+    }
+}
+
 fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
     hash_parts_with(compressor(), parts)
 }
 
 fn hash_parts_with(compress: Compress, parts: &[&[u8]]) -> [u8; 32] {
-    let mut h: [u32; 8] =
-        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut h = IV;
     let (mut block, mut fill, mut total) = ([0u8; 64], 0, 0u64);
     for part in parts {
         total += part.len() as u64;
@@ -189,11 +326,52 @@ fn hash_parts_with(compress: Compress, parts: &[&[u8]]) -> [u8; 32] {
     }
     block[56..].copy_from_slice(&(total * 8).to_be_bytes());
     compress(&mut h, std::slice::from_ref(&block));
+    digest_of(h)
+}
+
+fn digest_of(h: [u32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (c, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         c.copy_from_slice(&x.to_be_bytes());
     }
     out
+}
+
+/// Hashes `tag || m[i]` for both messages.
+fn hash_pair(tag: u8, m: [&[u8]; 2]) -> [[u8; 32]; 2] {
+    match compressor2() {
+        // Lockstep needs equal block counts, and a full first block.
+        Some(f) if m[0].len() == m[1].len() && m[0].len() >= 63 => hash_pair_with(f, tag, m),
+        _ => m.map(|m| hash_parts(&[&[tag], m])),
+    }
+}
+
+/// Requires `m[0].len() == m[1].len() >= 63`.
+fn hash_pair_with(compress: Compress2, tag: u8, m: [&[u8]; 2]) -> [[u8; 32]; 2] {
+    let len = m[0].len();
+    assert!(len >= 63 && m[1].len() == len);
+    let mut h = [IV; 2];
+    let first = m.map(|m| {
+        let mut block = [0u8; 64];
+        block[0] = tag;
+        block[1..].copy_from_slice(&m[..63]);
+        block
+    });
+    compress(&mut h, [std::slice::from_ref(&first[0]), std::slice::from_ref(&first[1])]);
+    let split = m.map(|m| m[63..].as_chunks::<64>());
+    compress(&mut h, [split[0].0, split[1].0]);
+    let fill = split[0].1.len();
+    let count = if fill < 56 { 1 } else { 2 };
+    let tail = split.map(|(_, rest)| {
+        let mut blocks = [[0u8; 64]; 2];
+        let bytes = blocks.as_flattened_mut();
+        bytes[..fill].copy_from_slice(rest);
+        bytes[fill] = 0x80;
+        bytes[64 * count - 8..64 * count].copy_from_slice(&((len as u64 + 1) * 8).to_be_bytes());
+        blocks
+    });
+    compress(&mut h, [&tail[0][..count], &tail[1][..count]]);
+    h.map(digest_of)
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest.
@@ -202,7 +380,13 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 15)] as char);
+    }
+    out
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -224,13 +408,31 @@ pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 
 /// Tree levels, leaves first; an odd last node is carried up unchanged.
 fn levels(bsrc: &[u8]) -> Vec<Vec<[u8; 32]>> {
-    let leaf = |p: &[u8]| hash_parts(&[&[0], p]);
-    let mut out = vec![if bsrc.is_empty() { vec![leaf(&[])] } else { bsrc.chunks(PAGE_BYTES).map(leaf).collect() }];
+    let mut leaves = Vec::with_capacity(bsrc.len().div_ceil(PAGE_BYTES).max(1));
+    for two in bsrc.chunks(2 * PAGE_BYTES) {
+        match two.split_at_checked(PAGE_BYTES) {
+            Some((a, b)) if !b.is_empty() => leaves.extend(hash_pair(0, [a, b])),
+            _ => leaves.push(hash_parts(&[&[0], two])),
+        }
+    }
+    if bsrc.is_empty() {
+        leaves.push(hash_parts(&[&[0]]));
+    }
+    let mut out = vec![leaves];
     while out[out.len() - 1].len() > 1 {
-        let next = out[out.len() - 1]
-            .chunks(2)
-            .map(|p| if p.len() == 2 { hash_parts(&[&[1], &p[0], &p[1]]) } else { p[0] })
-            .collect();
+        let level = &out[out.len() - 1];
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for four in level.chunks(4) {
+            if four.len() == 4 {
+                let (a, b) = four.split_at(2);
+                next.extend(hash_pair(1, [a.as_flattened(), b.as_flattened()]));
+            } else {
+                next.extend(four.chunks(2).map(|p| match p {
+                    [a, b] => hash_parts(&[&[1], a, b]),
+                    _ => p[0],
+                }));
+            }
+        }
         out.push(next);
     }
     out
@@ -473,7 +675,9 @@ fn check(cert: &[u8], bsrc: &[u8], req: &VerifyProofRequest) -> Result<Vec<Proof
     if bsrc.len().div_ceil(PAGE_BYTES).max(1) != page_count as usize {
         return Err("PAGE_COUNT_MISMATCH");
     }
-    if !req.cited_pages_only && merkle_root(bsrc).0 != root {
+    // A full check builds the tree once and reuses it for every inclusion proof.
+    let tree = (!req.cited_pages_only).then(|| levels(bsrc));
+    if tree.as_ref().is_some_and(|t| root_of(t).0 != root) {
         return Err("ROOT_MISMATCH");
     }
     let pages = pages_of(&spans);
@@ -485,10 +689,17 @@ fn check(cert: &[u8], bsrc: &[u8], req: &VerifyProofRequest) -> Result<Vec<Proof
             return Err("BAD_PROOF_SET");
         }
         let depth = r.array::<1>()?[0] as usize;
-        let proof = (0..depth).map(|_| r.array::<32>()).collect::<Result<Vec<_>, _>>()?;
-        let start = p as usize * PAGE_BYTES;
-        let page = &bsrc[start..bsrc.len().min(start + PAGE_BYTES)];
-        if !verify_inclusion(&root, page, p, page_count, &proof) {
+        let proof = r.take(depth * 32)?.as_chunks::<32>().0;
+        let included = match &tree {
+            // The tree matches `root`, so only its own sibling path can prove the page.
+            Some(t) => path(t, p as usize) == proof,
+            None => {
+                let start = p as usize * PAGE_BYTES;
+                let page = &bsrc[start..bsrc.len().min(start + PAGE_BYTES)];
+                verify_inclusion(&root, page, p, page_count, proof)
+            }
+        };
+        if !included {
             return Err("INCLUSION_FAILED");
         }
     }
@@ -669,6 +880,102 @@ mod tests {
         assert_eq!(scalar(&[b"abc"]), sha256(b"abc"));
     }
 
+    fn scalar_hash(parts: &[&[u8]]) -> [u8; 32] {
+        hash_parts_with(compress_blocks_scalar, parts)
+    }
+
+    fn test_bytes(n: usize) -> Vec<u8> {
+        (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+    }
+
+    #[test]
+    fn paired_hashes_match_scalar() {
+        let data = test_bytes(2 * 65_536 + 1);
+        for n in (0..=200).chain([4095, 4096, 4097, 8192, 12_288, 16_384, 65_536]) {
+            // Distinct, unaligned messages catch swapped lanes and aligned-load assumptions.
+            let m = [&data[..n], &data[65_537..65_537 + n]];
+            for tag in [0, 1, 0xff] {
+                let want = m.map(|m| scalar_hash(&[&[tag], m]));
+                assert_eq!(hash_pair(tag, m), want, "len {n} tag {tag}");
+            }
+        }
+        let uneven = [&data[..100], &data[..4096]];
+        assert_eq!(hash_pair(0, uneven), uneven.map(|m| scalar_hash(&[&[0], m])));
+    }
+
+    /// `levels` without pairing or hardware.
+    fn scalar_levels(src: &[u8]) -> Vec<Vec<[u8; 32]>> {
+        let leaf = |p: &[u8]| scalar_hash(&[&[0], p]);
+        let mut out = vec![if src.is_empty() { vec![leaf(&[])] } else { src.chunks(PAGE_BYTES).map(leaf).collect() }];
+        while out[out.len() - 1].len() > 1 {
+            let next = out[out.len() - 1]
+                .chunks(2)
+                .map(|p| if p.len() == 2 { scalar_hash(&[&[1], &p[0], &p[1]]) } else { p[0] })
+                .collect();
+            out.push(next);
+        }
+        out
+    }
+
+    #[test]
+    fn trees_match_scalar() {
+        let data = test_bytes(20 * PAGE_BYTES + 1);
+        let pages = (1..=20).flat_map(|p| [p * PAGE_BYTES - 1, p * PAGE_BYTES, p * PAGE_BYTES + 1]);
+        for n in [0, 1, 63, 64, 65_536].into_iter().chain(pages.filter(|&n| n <= data.len())) {
+            let want = scalar_levels(&data[..n]);
+            assert_eq!(levels(&data[..n]), want, "len {n}");
+            let pages = want[0].len() as u32;
+            let root = scalar_hash(&[&[2], &pages.to_le_bytes(), &want[want.len() - 1][0]]);
+            assert_eq!(merkle_root(&data[..n]), (root, pages), "len {n}");
+        }
+    }
+
+    /// Recomputes the commitment after tampering, so that the inclusion check is reached.
+    fn reseal(mut body: Vec<u8>) -> Vec<u8> {
+        let commitment = sha256(&body);
+        body.extend(commitment);
+        body
+    }
+
+    #[test]
+    fn corrupted_inclusion_proofs_are_rejected() {
+        for pages in [1usize, 2, 3, 5, 7, 8] {
+            let src = test_bytes(pages * PAGE_BYTES - 7);
+            for page in 0..pages {
+                let start = (page * PAGE_BYTES) as u32;
+                let span = ProofSpan { fact_id: 1, byte_start: start, byte_len: 8, trust_tier: 2, flags: 0 };
+                let p = issue_proof(&src, &IssueProofRequest { spans: vec![span], ..Default::default() }).unwrap();
+                let body = &p.cert[..p.cert.len() - 32];
+                // Header, one span, proof count and page index precede the depth byte.
+                let depth_at = HEADER + SPAN + 8;
+                let depth = body[depth_at];
+                let mut bad = vec![];
+                for at in (depth_at + 1..body.len()).step_by(32) {
+                    let mut b = body.to_vec();
+                    b[at] ^= 1;
+                    bad.push(b);
+                }
+                let mut longer = body.to_vec();
+                longer[depth_at] = depth + 1;
+                longer.extend([0; 32]);
+                bad.push(longer);
+                if depth > 0 {
+                    let mut shorter = body[..body.len() - 32].to_vec();
+                    shorter[depth_at] = depth - 1;
+                    bad.push(shorter);
+                }
+                for cited_pages_only in [false, true] {
+                    let req = VerifyProofRequest { cited_pages_only, ..Default::default() };
+                    assert!(verify_proof(&p.cert, &src, &req).valid, "{pages} pages, page {page}");
+                    for b in &bad {
+                        let got = verify_proof(&reseal(b.clone()), &src, &req);
+                        assert_eq!(got.failure_code.as_deref(), Some("INCLUSION_FAILED"), "{pages} pages, {page}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn inclusion_proofs() {
         for pages in 1..10u32 {
@@ -732,11 +1039,7 @@ mod tests {
         cert[sibling..].copy_from_slice(&left);
         let commitment = sha256(&cert);
         cert.extend(commitment);
-        let req = VerifyProofRequest {
-            expected_merkle_root: Some(root),
-            cited_pages_only: true,
-            ..Default::default()
-        };
+        let req = VerifyProofRequest { expected_merkle_root: Some(root), cited_pages_only: true, ..Default::default() };
         assert_eq!(verify_proof(&cert, &forged, &req).failure_code.as_deref(), Some("INCLUSION_FAILED"));
     }
 

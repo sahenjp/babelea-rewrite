@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Version 1 is `magic, gen`; version 2 adds the store id; version 3 checksums record prefixes.
 const LOG_MAGIC_V1: [u8; 8] = *b"BABLOG\x01\0";
@@ -64,7 +65,8 @@ pub struct Store {
     /// Offset and header of the last applied record, to detect a recreated log.
     tail: Option<(u64, [u8; 8])>,
     notes: Vec<Note>,
-    delta: Segment,
+    /// Segment over `notes`, rebuilt lazily; cleared whenever `notes` changes.
+    delta: OnceLock<Segment>,
     next_id: u32,
     /// Set once a writer holds the lock; 0 before that.
     store_id: u64,
@@ -72,6 +74,13 @@ pub struct Store {
 
 fn segment(inputs: &[Input], gen: u64) -> Result<Segment> {
     Segment::open(Bytes::Owned(build(inputs, gen, 0).into()))
+}
+
+/// Builds the delta segment for `notes`; `build` output always passes `Segment::open`,
+/// so the only failure mode is running out of memory.
+fn delta_segment(notes: &[Note]) -> Segment {
+    let inputs = notes.iter().map(input).collect::<Vec<_>>();
+    segment(&inputs, 0).expect("self-built segment always validates")
 }
 
 #[derive(Clone, Copy)]
@@ -323,7 +332,7 @@ impl Store {
             log_at: 0,
             tail: None,
             notes: vec![],
-            delta: segment(&[], 0)?,
+            delta: OnceLock::new(),
             next_id: 1,
             store_id: 0,
         };
@@ -426,7 +435,7 @@ impl Store {
         self.base = base;
         self.base_dead.clear();
         self.notes.clear();
-        self.delta = segment(&[], 0)?;
+        self.delta = OnceLock::new();
         self.log_at = 0;
         self.tail = None;
         Ok(())
@@ -492,12 +501,19 @@ impl Store {
             self.base_dead.sort_unstable();
             self.base_dead.dedup();
         }
-        self.delta = segment(&self.notes.iter().map(input).collect::<Vec<_>>(), 0)?;
+        // Rebuilt on the next `views`; clearing keeps multi-add ingest O(N) overall.
+        self.delta = OnceLock::new();
         Ok(())
     }
 
     pub fn views(&self) -> [View<'_>; 2] {
-        [View { seg: &self.base, dead: &self.base_dead }, View { seg: &self.delta, dead: &[] }]
+        let delta = self.delta.get_or_init(|| delta_segment(&self.notes));
+        [View { seg: &self.base, dead: &self.base_dead }, View { seg: delta, dead: &[] }]
+    }
+
+    /// Number of uncompacted passages in the WAL delta without forcing a rebuild.
+    pub fn delta_len(&self) -> usize {
+        self.notes.len()
     }
 
     /// Number of live passages.
@@ -1431,5 +1447,37 @@ mod tests {
         ids.dedup();
         assert_eq!((s.len(), ids.len()), (160, 160));
         assert!(s.base.gen() > 0);
+    }
+
+    #[test]
+    fn five_hundred_sequential_adds_stay_exact() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Store>();
+        let t = Tmp::new();
+        let mut s = Store::open(&t.store(), true).unwrap();
+        for i in 0..500 {
+            let text = format!("zqx{i}");
+            assert_eq!(s.add("s", 1, &text, None).unwrap(), i as u32 + 1);
+        }
+        assert_eq!(s.len(), 500);
+        let mut ids: Vec<u32> = s.views().iter().flat_map(|v| v.seg.inputs().map(|d| d.id)).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=500).collect::<Vec<_>>());
+        let hits = find(&mut s, "zqx499");
+        assert_eq!(hits.first().map(String::as_str), Some("zqx499"));
+        assert_eq!(find(&mut s, "zqx0").first().map(String::as_str), Some("zqx0"));
+        assert!(s.delete(251).unwrap());
+        assert_eq!(s.len(), 499);
+        assert!(!find(&mut s, "zqx250").contains(&"zqx250".to_string()));
+        assert_eq!(find(&mut s, "zqx499"), hits);
+        drop(s);
+        let mut r = Store::open(&t.store(), false).unwrap();
+        assert_eq!(r.len(), 499);
+        let mut ids: Vec<u32> = r.views().iter().flat_map(|v| v.seg.inputs().map(|d| d.id)).collect();
+        ids.sort_unstable();
+        let want: Vec<u32> = (1..=500).filter(|&i| i != 251).collect();
+        assert_eq!(ids, want);
+        assert_eq!(find(&mut r, "zqx499"), hits);
+        assert!(!find(&mut r, "zqx250").contains(&"zqx250".to_string()));
     }
 }

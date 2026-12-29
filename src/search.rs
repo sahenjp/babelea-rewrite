@@ -2,7 +2,7 @@
 
 use crate::index::{Doc, Segment, TF_MAX, TURN};
 use crate::kernel::{Acc, CHUNK};
-use crate::lex::{fit_tokens, Lexer};
+use crate::lex::{fit_tokens, fit_tokens_memo, Lexer};
 use crate::text::{self, Cues, Window};
 use std::collections::BinaryHeap;
 
@@ -183,6 +183,10 @@ pub struct Searcher {
     found: Found,
     /// Query-term matches `(start, end, term)` in the passage being excerpted.
     spots: Vec<(usize, usize, usize)>,
+    /// Per-byte cached token steps for overlapping excerpt windows.
+    memo: Vec<u16>,
+    /// Conservative score threshold carried from `expand()` into the smoothed scan.
+    floor: u16,
 }
 
 fn idf(n: f32, df: u32) -> f32 {
@@ -244,12 +248,28 @@ impl Speakers {
     }
 }
 
+/// Retains the `k` largest lanes in place, breaking ties toward earlier entries.
+fn shrink_lanes(best: &mut Vec<Lane>, scores: &mut Vec<u16>, k: usize) -> u16 {
+    scores.clear();
+    scores.extend(best.iter().map(|b| b.0));
+    let kth = *scores.select_nth_unstable_by(k - 1, |a, b| b.cmp(a)).1;
+    let mut ties = k - scores[..k].iter().filter(|&&s| s > kth).count();
+    best.retain(|b| {
+        let tie = b.0 == kth && ties > 0;
+        ties -= tie as usize;
+        b.0 > kth || tie
+    });
+    kth
+}
+
 /// Fills `best` with the `k` largest smoothed lanes over all views, in slot order; ties go to earlier slots.
+#[allow(clippy::too_many_arguments)]
 fn top_into(
     accs: &[Acc],
     views: &[View],
     near: (f32, f32),
     k: usize,
+    init_theta: u16,
     raw: &mut Vec<u32>,
     best: &mut Vec<Lane>,
     scores: &mut Vec<u16>,
@@ -262,19 +282,7 @@ fn top_into(
     if best.capacity() < 4 * k {
         best.reserve(4 * k - best.capacity());
     }
-    let mut theta = 0u16;
-    let mut shrink = |best: &mut Vec<Lane>| {
-        scores.clear();
-        scores.extend(best.iter().map(|b| b.0));
-        let kth = *scores.select_nth_unstable_by(k - 1, |a, b| b.cmp(a)).1;
-        let mut ties = k - scores[..k].iter().filter(|&&s| s > kth).count();
-        best.retain(|b| {
-            let tie = b.0 == kth && ties > 0;
-            ties -= tie as usize;
-            b.0 > kth || tie
-        });
-        kth
-    };
+    let mut theta = init_theta;
     let (w1, w2) = (q16(near.0), q16(near.1));
     let flat = w1 == 0 && w2 == 0;
     for (vi, (acc, view)) in accs.iter().zip(views).enumerate() {
@@ -311,19 +319,19 @@ fn top_into(
                 }
             }
             if best.len() > 4 * k {
-                theta = shrink(best);
+                theta = shrink_lanes(best, scores, k);
             }
         }
     }
     if best.len() > k {
-        shrink(best);
+        shrink_lanes(best, scores, k);
     }
 }
 
 #[cfg(test)]
 fn top(accs: &[Acc], views: &[View], near: (f32, f32), k: usize, raw: &mut Vec<u32>) -> Vec<Lane> {
     let (mut best, mut scores) = (Vec::new(), Vec::new());
-    top_into(accs, views, near, k, raw, &mut best, &mut scores);
+    top_into(accs, views, near, k, 0, raw, &mut best, &mut scores);
     best
 }
 
@@ -336,6 +344,7 @@ impl Searcher {
     ///
     /// `View::dead` must be sorted.
     pub fn search<'a>(&mut self, views: &[View<'a>], query: &str, opt: &Options) -> Pack<'a> {
+        self.floor = 0;
         let order: Vec<u64> = self.lx.terms(query.as_bytes()).iter().map(|t| t.hash).collect();
         let n = views.iter().map(|v| v.seg.len()).sum::<usize>() as f32;
         if order.is_empty() || n == 0.0 {
@@ -436,7 +445,7 @@ impl Searcher {
             self.base[vi].add_capped(&mut self.extra[vi], (EXPAND_CAP * scale) as u16);
         }
 
-        top_into(&self.base, views, NEAR, POOL, &mut self.raw, &mut self.top_best, &mut self.top_scores);
+        top_into(&self.base, views, NEAR, POOL, self.floor, &mut self.raw, &mut self.top_best, &mut self.top_scores);
         let max_len = 4 * opt.excerpt.clamp(4, 1 << 20);
         let inv_scale = 1.0 / scale;
         let mut cands: Vec<Cand> = self
@@ -467,7 +476,16 @@ impl Searcher {
 
     /// Weighs rare terms of the best passages, which lead to related passages.
     fn expand(&mut self, views: &[View], terms: &[Query], speakers: &Speakers, n: f32) -> Vec<(Query, Option<(u32, u32)>)> {
-        top_into(&self.base, views, (0.0, 0.0), 4 * SEEDS, &mut self.raw, &mut self.top_best, &mut self.top_scores);
+        top_into(&self.base, views, (0.0, 0.0), POOL, 0, &mut self.raw, &mut self.top_best, &mut self.top_scores);
+        // Expansion and non-negative smoothing never lower scores, so `min - 1` is exact for strict `> theta`.
+        self.floor = if self.top_best.len() == POOL {
+            self.top_best.iter().map(|b| b.0).min().unwrap_or(0).saturating_sub(1)
+        } else {
+            0
+        };
+        if self.top_best.len() > 4 * SEEDS {
+            shrink_lanes(&mut self.top_best, &mut self.top_scores, 4 * SEEDS);
+        }
         let mut seeds: Vec<(f32, u32, u32)> = self
             .top_best
             .iter()
@@ -674,12 +692,14 @@ impl Searcher {
                 }
                 upper[i] = rem_sum;
             }
+            self.memo.clear();
+            self.memo.resize(text.len(), 0);
             let mut best = 0.0;
             for (i, &(from, ..)) in self.spots.iter().enumerate() {
                 if best >= upper[i] {
                     break;
                 }
-                let (len, used) = fit_tokens(&text[from..], limit);
+                let (len, used) = fit_tokens_memo(&text[from..], limit, &mut self.memo[from..]);
                 let (mut seen, mut sum) = (0u32, 0.0);
                 for &(_, _, q) in self.spots[i..].iter().take_while(|s| s.1 <= from + len) {
                     if seen >> q & 1 == 0 {
@@ -841,5 +861,96 @@ mod tests {
         acc.add_term(&s, Lexer::new().hash("word").unwrap(), 5000);
         let got = top(&[acc], &[View { seg: &s, dead: &[] }], (0.0, 0.0), 0, &mut vec![]);
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn floor_and_memo_match_reference_on_ties_and_multi_view() {
+        let pad = "filler context words here ".repeat(15);
+        let mut texts_a = Vec::new();
+        let mut texts_b = Vec::new();
+        for i in 0..180 {
+            let sess = if i % 2 == 0 { "s0" } else { "s1" };
+            let txt = if i % 9 == 0 {
+                format!("{pad}alpha beta shared token {pad} alpha gamma {i}")
+            } else {
+                "alpha beta shared token".to_string()
+            };
+            texts_a.push((sess, 100 + (i % 5), txt));
+        }
+        for i in 0..180 {
+            let sess = if i % 3 == 0 { "t0" } else { "t1" };
+            let txt = if i % 7 == 0 {
+                format!("{pad}日本語のアルファ shared alpha beta {pad} beta delta {i}")
+            } else {
+                "alpha beta shared token".to_string()
+            };
+            texts_b.push((sess, 100 + (i % 4), txt));
+        }
+        let va: Vec<(&str, i32, &str)> = texts_a.iter().map(|t| (t.0, t.1, t.2.as_str())).collect();
+        let vb: Vec<(&str, i32, &str)> = texts_b.iter().map(|t| (t.0, t.1, t.2.as_str())).collect();
+        let sa = seg(&va);
+        let sb = seg(&vb);
+        let dead_a: Vec<u32> = (0..sa.slots() as u32).step_by(17).collect();
+        let dead_b: Vec<u32> = (1..sb.slots() as u32).step_by(23).collect();
+        let views = [View { seg: &sa, dead: &dead_a }, View { seg: &sb, dead: &dead_b }];
+        let mut se = Searcher::new();
+        // Verify floor > 0 is actually exercised, then compare against floor = 0 and un-memoized `fit_tokens`.
+        for q in ["alpha beta", "alpha shared gamma", "alpha beta delta"] {
+            let opt = Options { budget: 240, excerpt: 24, today: Some(102), names: &["m"], ..Options::default() };
+            let got = se.search(&views, q, &opt);
+            let floor_used = se.floor;
+            assert!(floor_used > 0, "expected warm-start floor > 0 for {q}");
+            let mut ref_best = Vec::new();
+            let mut ref_scores = Vec::new();
+            let mut ref_raw = Vec::new();
+            top_into(&se.base, &views, NEAR, POOL, 0, &mut ref_raw, &mut ref_best, &mut ref_scores);
+            assert_eq!(se.top_best, ref_best, "top_best mismatch for {q} (floor={floor_used})");
+            for h in &got.hits {
+                let text = views[h.view].seg.text(h.doc);
+                let (fit, used) = fit_tokens(text, opt.excerpt);
+                assert!(fit <= text.len());
+                if h.text.len() < text.len() {
+                    let mut ref_se = Searcher::new();
+                    let terms: Vec<Query> = ref_se
+                        .lx
+                        .terms(q.as_bytes())
+                        .iter()
+                        .map(|t| Query { hash: t.hash, idf: 1.0 })
+                        .collect();
+                    let (memo_txt, memo_cost) = se.excerpt(text, &terms, opt.excerpt);
+                    let mut unmemo_range = (0, fit, used);
+                    if fit < text.len() {
+                        let mut spots = Vec::new();
+                        for t in ref_se.lx.terms(text) {
+                            if let Some(idx) = terms.iter().position(|qq| qq.hash == t.hash) {
+                                spots.push((t.pos as usize, t.end as usize, idx));
+                            }
+                        }
+                        let mut best = 0.0f32;
+                        for (i, &(from, ..)) in spots.iter().enumerate() {
+                            let (len, u) = fit_tokens(&text[from..], opt.excerpt);
+                            let (mut seen, mut sum) = (0u32, 0.0f32);
+                            for &(_, _, idx) in spots[i..].iter().take_while(|s| s.1 <= from + len) {
+                                if seen >> idx & 1 == 0 {
+                                    seen |= 1 << idx;
+                                    sum += terms[idx].idf;
+                                }
+                            }
+                            if sum > best {
+                                (best, unmemo_range) = (sum, (from, from + len, u));
+                            }
+                            if from + len == text.len() {
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(memo_txt, std::str::from_utf8(&text[unmemo_range.0..unmemo_range.1]).unwrap_or(""));
+                    assert_eq!(memo_cost, unmemo_range.2);
+                }
+            }
+            // Empty query resets `floor` to 0.
+            let _ = se.search(&views, "", &opt);
+            assert_eq!(se.floor, 0);
+        }
     }
 }

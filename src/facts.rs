@@ -268,9 +268,11 @@ impl Fact {
     /// Parses a statement; relative dates resolve against `recorded_at`.
     pub fn statement(id: FactId, text: &str, source_pack: &str, recorded_at: i32, tier: TrustTier) -> Fact {
         let clean = normalize_text(text);
-        let (validity, undated) = resolve_validity(&clean, recorded_at);
+        // One date scan is shared by validity and entity extraction.
+        let dates = find_dates(&clean, recorded_at);
+        let (validity, undated) = resolve_validity_with(&clean, &dates);
         let triple = parse_triple(&undated);
-        let entities = extract_entities(&clean, recorded_at);
+        let entities = extract_entities_with(&clean, &dates);
         let mut f = Fact::unparsed(id, text, &clean, source_pack, recorded_at, tier);
         (f.validity, f.entities) = (validity, entities);
         f.negated = is_negated(&f.normalized);
@@ -347,23 +349,36 @@ impl Fact {
 
 /// Folds full-width forms, digit grouping, 億/万/千 numerals and whitespace.
 pub fn normalize_text(text: &str) -> String {
-    let folded: Vec<char> = text
-        .chars()
-        .map(|c| match c {
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+    // Fold and drop grouping commas in one pass; the comma test reads the folded
+    // digits around it straight from the source bytes (fullwidth digits fold to ASCII).
+    let b = text.as_bytes();
+    let folded_digit = |p: usize| {
+        matches!(b.get(p), Some(&x) if x.is_ascii_digit())
+            || matches!((b.get(p), b.get(p + 1), b.get(p + 2)), (Some(0xEF), Some(0xBC), Some(0x90..=0x99)))
+    };
+    let mut chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut prev_digit = false;
+    for (at, orig) in text.char_indices() {
+        let c = match orig {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(orig as u32 - 0xfee0).unwrap_or(orig),
             '\u{3000}' => ' ',
-            _ => c,
-        })
-        .collect();
-    let digit = |i: usize| folded.get(i).is_some_and(char::is_ascii_digit);
-    let chars: Vec<char> = folded
-        .iter()
-        .enumerate()
-        .filter(|&(i, &c)| {
-            !(c == ',' && i > 0 && digit(i - 1) && (1..=3).all(|d| digit(i + d)) && !digit(i + 4))
-        })
-        .map(|(_, &c)| c)
-        .collect();
+            _ => orig,
+        };
+        // A grouping comma sits between a digit and exactly three more digits.
+        if c == ',' && prev_digit && {
+            let mut p = at + orig.len_utf8();
+            let mut run = 0;
+            while run < 4 && folded_digit(p) {
+                p += if b[p] == 0xEF { 3 } else { 1 };
+                run += 1;
+            }
+            run == 3 && !folded_digit(p)
+        } {
+            continue;
+        }
+        chars.push(c);
+        prev_digit = c.is_ascii_digit();
+    }
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
@@ -774,7 +789,11 @@ fn day_month_year(s: &str, at: usize) -> Option<DateSpan> {
 
 /// Resolves the validity of a normalized statement and returns it with date clauses removed.
 pub fn resolve_validity(text: &str, today: i32) -> (Validity, String) {
-    let mut dates = find_dates(text, today);
+    resolve_validity_with(text, &find_dates(text, today))
+}
+
+fn resolve_validity_with(text: &str, found: &[DateSpan]) -> (Validity, String) {
+    let mut dates = found.to_vec();
     // A bare year is a date only when a date preposition introduces it.
     let low = text.to_ascii_lowercase();
     for (i, w) in low.as_bytes().windows(4).enumerate() {
@@ -964,6 +983,10 @@ fn is_code_symbol(w: &str) -> bool {
 
 /// Extracts typed entities from a normalized statement.
 pub fn extract_entities(text: &str, today: i32) -> Vec<Entity> {
+    extract_entities_with(text, &find_dates(text, today))
+}
+
+fn extract_entities_with(text: &str, dates: &[DateSpan]) -> Vec<Entity> {
     let mut out: Vec<Entity> = Vec::new();
     let mut add = |t: &str, kind| {
         let t = t.trim();
@@ -971,10 +994,9 @@ pub fn extract_entities(text: &str, today: i32) -> Vec<Entity> {
             out.push(Entity { text: t.to_string(), kind });
         }
     };
-    let dates = find_dates(text, today);
     let mut masked = String::new();
     let mut at = 0;
-    for d in &dates {
+    for d in dates {
         add(&text[d.start..d.end], EntityKind::Date);
         masked.push_str(&text[at..d.start]);
         masked.push_str(" , ");
@@ -1139,7 +1161,7 @@ pub struct CodeFact {
     pub text: String,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Lang {
     Rust,
     Python,
@@ -1188,8 +1210,13 @@ fn code_only(line: &str, lang: Lang, st: &mut LexState) -> String {
                 st.quote = None;
             }
         } else {
-            let head = out.to_ascii_lowercase();
-            let raw_python = lang == Lang::Python && ["r", "rb", "rf"].iter().any(|p| head.ends_with(p));
+            // Python raw-string prefixes, matched on the tail bytes instead of a
+            // full lowercase copy of `out` per character.
+            let ends_ci = |p: &[u8]| {
+                let b = out.as_bytes();
+                b.len() >= p.len() && b[b.len() - p.len()..].eq_ignore_ascii_case(p)
+            };
+            let raw_python = lang == Lang::Python && (ends_ci(b"r") || ends_ci(b"rb") || ends_ci(b"rf"));
             let ident_before = out.ends_with(|p: char| p.is_alphanumeric() && p != 'b' || p == '_');
             if c == '#' && lang == Lang::Python || lang != Lang::Python && rest.starts_with("//") {
                 break;
@@ -1631,7 +1658,8 @@ pub fn simhash64(text: &str) -> u64 {
     for t in tokens(text) {
         let h = mix(fnv1a(t.as_bytes()));
         for (bit, a) in acc.iter_mut().enumerate() {
-            *a = a.saturating_add(if h >> bit & 1 == 1 { 1 } else { -1 });
+            // Branchless +/- 1; saturating keeps extreme token counts from overflowing.
+            *a = a.saturating_add((((h >> bit) & 1) as i32) * 2 - 1);
         }
     }
     acc.iter().enumerate().filter(|(_, &a)| a > 0).fold(0, |h, (bit, _)| h | 1 << bit)
@@ -3722,5 +3750,273 @@ mod tests {
     fn digits_at_past_end_does_not_panic() {
         assert_eq!(digits_at(b"123", 10), (0, 0));
         assert_eq!(digits_at(b"123", 3), (0, 0));
+    }
+
+    /// The pre-optimization `code_only`, kept as the reference for exact parity.
+    fn code_only_ref(line: &str, lang: Lang, st: &mut LexState) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0;
+        while let Some(c) = line[i..].chars().next() {
+            let rest = &line[i..];
+            let mut step = c.len_utf8();
+            if st.in_block {
+                if rest.starts_with("*/") {
+                    st.in_block = false;
+                    step = 2;
+                }
+            } else if let Some((close, raw)) = &st.quote {
+                let next = rest[step..].chars().next();
+                let escaped = c == '\\'
+                    && (!*raw
+                        || lang == Lang::Python && next.is_some_and(|n| close.starts_with(n) && rest[2..].contains(n)));
+                if escaped {
+                    step += next.map_or(0, char::len_utf8);
+                } else if rest.starts_with(close.as_str()) {
+                    step = close.len();
+                    out.push(close.chars().next().unwrap_or('"'));
+                    st.quote = None;
+                }
+            } else {
+                let head = out.to_ascii_lowercase();
+                let raw_python = lang == Lang::Python && ["r", "rb", "rf"].iter().any(|p| head.ends_with(p));
+                let ident_before = out.ends_with(|p: char| p.is_alphanumeric() && p != 'b' || p == '_');
+                if c == '#' && lang == Lang::Python || lang != Lang::Python && rest.starts_with("//") {
+                    break;
+                } else if lang != Lang::Python && rest.starts_with("/*") {
+                    st.in_block = true;
+                    step = 2;
+                } else if lang == Lang::Python && (rest.starts_with("\"\"\"") || rest.starts_with("'''")) {
+                    st.quote = Some((rest[..3].to_string(), raw_python));
+                    out.push(c);
+                    step = 3;
+                } else if let Some((len, close)) = rust_raw(rest).filter(|_| lang == Lang::Rust && !ident_before) {
+                    st.quote = Some((close, true));
+                    out.push('"');
+                    step = len;
+                } else if c == '\'' && lang == Lang::Rust {
+                    let mut ahead = rest[1..].chars();
+                    if ahead.next() == Some('\\') || ahead.next() == Some('\'') {
+                        st.quote = Some(("'".into(), false));
+                    }
+                    out.push(c);
+                } else {
+                    if matches!(c, '"' | '\'' | '`') {
+                        st.quote = Some((c.to_string(), raw_python || c == '`' && lang == Lang::Go));
+                    }
+                    out.push(c);
+                }
+            }
+            i += step;
+        }
+        if let Some((close, _)) = &st.quote {
+            let multi = close.len() == 3 || close == "`" || lang == Lang::Rust && close.starts_with('"');
+            if !multi && !line.ends_with('\\') {
+                st.quote = None;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn code_only_matches_the_reference_on_string_prefixes() {
+        let py = [
+            r#"s = r"raw\n" + 'x'"#,
+            r#"s = rb"b\x" + "t""#,
+            r#"s = rf"{x}"; t = u"v""#,
+            r#"s = R"up""#,
+            r#"x = bar"quoted""#,
+            r#"x = b"bytes""#,
+            r#"x = br"both""#,
+            r#"x = fr"f{1}""#,
+            r#"x = rB"mixed""#,
+            r#"x = Rb"mixed""#,
+            r#"y = r'raw single'"#,
+            r#"z = 1, 2, 3  # r"comment only""#,
+            "v = rrr + brrr",
+            r#"w = 'a' + "b" + `c`"#,
+            r#"q = """start"#,
+            r#"inside " quote"#,
+            r#"end""""#,
+            r#"x = 1  # not a "string""#,
+            "",
+        ];
+        let rs = [
+            r#"let s = r"raw";"#,
+            r##"let s = r#"hash"#;"##,
+            r#"let b = b"bytes";"#,
+            "let c = 'x';",
+            r#"let n = '\n';"#,
+            r#"let l: &'a str = "s";"#,
+            "x /* mid */ = 1 // done",
+            r#"let t = format!("{}", x); // trailing"#,
+            r#"let m = "multi \
+line";"#,
+        ];
+        let script = ["const s = \"d\"; // c", "import { x } from './x';", "let t = `tpl ${x}`;"];
+        let go = ["s := `raw`", "// go comment"];
+        let groups = [(Lang::Python, py.as_slice()), (Lang::Rust, rs.as_slice()), (Lang::Script, script.as_slice()), (Lang::Go, go.as_slice())];
+        for (lang, lines) in groups {
+            let (mut a, mut b) = (LexState::default(), LexState::default());
+            for line in lines {
+                assert_eq!(code_only(line, lang, &mut a), code_only_ref(line, lang, &mut b), "{lang:?}: {line}");
+                assert_eq!(a.in_block, b.in_block);
+            }
+        }
+    }
+
+    #[test]
+    fn code_only_matches_the_reference_on_a_sixteen_kib_line() {
+        let mut long = String::from("v = ");
+        while long.len() < 16 << 10 {
+            long.push_str("f(1) + ");
+        }
+        long.push_str(r#"g(r"tail")"#);
+        let (mut a, mut b) = (LexState::default(), LexState::default());
+        let got = code_only(&long, Lang::Python, &mut a);
+        assert_eq!(got, code_only_ref(&long, Lang::Python, &mut b));
+        assert!(got.starts_with("v = f(1) + f(1)"));
+        assert!(got.ends_with("g(r\"\")"), "{got}");
+        let mut rs = String::from("let _ = ");
+        while rs.len() < 16 << 10 {
+            rs.push_str("f(1) + ");
+        }
+        rs.push_str("&'x;");
+        let (mut a, mut b) = (LexState::default(), LexState::default());
+        assert_eq!(code_only(&rs, Lang::Rust, &mut a), code_only_ref(&rs, Lang::Rust, &mut b));
+    }
+
+    /// The pre-optimization `normalize_text`, kept as the reference for exact parity.
+    fn normalize_text_ref(text: &str) -> String {
+        let folded: Vec<char> = text
+            .chars()
+            .map(|c| match c {
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                '\u{3000}' => ' ',
+                _ => c,
+            })
+            .collect();
+        let digit = |i: usize| folded.get(i).is_some_and(char::is_ascii_digit);
+        let chars: Vec<char> = folded
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| {
+                !(c == ',' && i > 0 && digit(i - 1) && (1..=3).all(|d| digit(i + d)) && !digit(i + 4))
+            })
+            .map(|(_, &c)| c)
+            .collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_digit() {
+                if let Some((value, end)) = grouped_number(&chars, i) {
+                    out.push_str(&value.to_string());
+                    i = end;
+                    continue;
+                }
+                let end = number_end(&chars, i);
+                out.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            if c.is_whitespace() {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            } else {
+                out.push(c);
+            }
+            i += 1;
+        }
+        out.trim_end().to_string()
+    }
+
+    #[test]
+    fn normalize_text_matches_the_reference() {
+        let cases = [
+            "１，０００　円 と3万",
+            "1,000,000",
+            "1,0000",
+            "1,00",
+            ",000",
+            "1,,000",
+            "1,00,000",
+            "0,999",
+            "12,345 and 1,234,567,890",
+            "",
+            "   ",
+            "１２３",
+            "1，2，3",
+            "価格は1，000円です",
+            "1，０００",
+            "1,000\n2,000",
+            "1,000.5",
+            "1,000.",
+            "a,b",
+            "x = 1,000; y = 2,00",
+            "100万5000円",
+            "2千3百",
+        ];
+        for t in cases {
+            assert_eq!(normalize_text(t), normalize_text_ref(t), "{t:?}");
+        }
+        // Deterministic fuzz over digits, commas (both widths) and fold targets.
+        let alphabet = ['0', '1', '2', '9', ',', '，', '０', '１', '３', 'x', '.', ' ', '　', 'a', '万', '円'];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..4000 {
+            let len = next() % 40;
+            let s: String = (0..len).map(|_| alphabet[next() % alphabet.len()]).collect();
+            assert_eq!(normalize_text(&s), normalize_text_ref(&s), "{s:?}");
+        }
+    }
+
+    /// The pre-optimization `simhash64`, kept as the reference for exact parity.
+    fn simhash64_ref(text: &str) -> u64 {
+        let mut acc = [0i32; 64];
+        for t in tokens(text) {
+            let h = mix(fnv1a(t.as_bytes()));
+            for (bit, a) in acc.iter_mut().enumerate() {
+                *a = a.saturating_add(if h >> bit & 1 == 1 { 1 } else { -1 });
+            }
+        }
+        acc.iter().enumerate().filter(|(_, &a)| a > 0).fold(0, |h, (bit, _)| h | 1 << bit)
+    }
+
+    #[test]
+    fn simhash64_matches_the_reference() {
+        for t in [
+            "",
+            "hello",
+            "The quick brown fox jumps over the lazy dog",
+            "本番環境は東京リージョンにあります",
+            "🎉🎊 party at the gateway",
+            "a b a b a b a b a b a b a b a b a b a b",
+            &"token ".repeat(500),
+            "Alpha lives in Paris since 2019.",
+        ] {
+            assert_eq!(simhash64(t), simhash64_ref(t), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn statement_matches_the_public_helpers() {
+        for text in [
+            "Alice lives in Paris since 2019.",
+            "The API key rotated on 2024-03-01.",
+            "価格は1，000円です",
+            "Bob moved to Tokyo until 2020.",
+            "a short one",
+            "",
+        ] {
+            let f = Fact::statement(7, text, "p", DAY, TrustTier::L1Corroborated);
+            let clean = normalize_text(text);
+            let (validity, _) = resolve_validity(&clean, DAY);
+            assert_eq!(f.validity, validity, "{text:?}");
+            assert_eq!(f.entities, extract_entities(&clean, DAY), "{text:?}");
+        }
     }
 }

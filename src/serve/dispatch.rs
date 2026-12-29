@@ -271,7 +271,7 @@ impl<M: BorrowMut<Memory>> BabeleaEngine<M> {
         let out = self.upsert(f, a.string("session")?.unwrap_or(pack), old, a.flag("auto_supersede", false)?)?;
         let result = obj! {"fact_id"=>out.id.to_string(),"fact_ids"=>ids(&[out.id]),"superseded_ids"=>ids(&out.superseded),
         "protected_ids"=>ids(&out.disputed),"quarantined_directive"=>out.quarantined.is_some(),"disputed_fork"=>!out.disputed.is_empty(),
-        "trust_tier"=>self.state.facts().effective_tier(out.id).unwrap_or(tier).as_str(),"delta_facts"=>self.memory.borrow().main.views()[1].seg.len() as u64};
+        "trust_tier"=>self.state.facts().effective_tier(out.id).unwrap_or(tier).as_str(),"delta_facts"=>self.memory.borrow().main.delta_len() as u64};
         Ok((Some(format!("saved #{}", out.id)), result))
     }
 

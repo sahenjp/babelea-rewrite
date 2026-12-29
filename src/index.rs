@@ -494,7 +494,7 @@ fn lex_part(part: &[(u32, u32, Input)]) -> Lexed {
 fn split_even<'a, 'b>(items: &'a [(u32, u32, Input<'b>)], parts: usize) -> Vec<&'a [(u32, u32, Input<'b>)]> {
     // Products of byte counts and part numbers can exceed a 32-bit `usize`.
     let total: u128 = items.iter().map(|x| x.2.text.len() as u128).sum();
-    let (mut out, mut start, mut acc) = (vec![], 0, 0u128);
+    let (mut out, mut start, mut acc) = (Vec::with_capacity(parts), 0, 0u128);
     for (i, x) in items.iter().enumerate() {
         acc += x.2.text.len() as u128;
         if acc * parts as u128 >= total * (out.len() as u128 + 1) || i + 1 == items.len() {
@@ -601,23 +601,34 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
     let mut table: Vec<(u64, u32)> = vec![(0, 0); init_cap];
     let mut terms: Vec<(u64, u32)> = Vec::with_capacity(init_cap / 2);
     let mut tids: Vec<u32> = Vec::with_capacity(n_posts);
-    for &(h, _, _) in lexed.iter().flat_map(|l| &l.posts) {
-        if terms.len() * 2 >= table.len() {
-            table = vec![(0, 0); table.len() * 4];
-            for (i, t) in terms.iter().enumerate() {
-                let at = probe(&table, t.0);
-                table[at] = (t.0, i as u32);
+    const PREFETCH_AHEAD: usize = 12;
+    for l in &lexed {
+        let posts = &l.posts;
+        for (idx, &(h, _, _)) in posts.iter().enumerate() {
+            if terms.len() * 2 >= table.len() {
+                table = vec![(0, 0); table.len() * 4];
+                let mask = table.len() - 1;
+                for (i, t) in terms.iter().enumerate() {
+                    if let Some(nt) = terms.get(i + PREFETCH_AHEAD) {
+                        prefetch_slice(&table, (nt.0 >> 20) as usize & mask);
+                    }
+                    let at = probe(&table, t.0);
+                    table[at] = (t.0, i as u32);
+                }
             }
+            if let Some(&(ph, _, _)) = posts.get(idx + PREFETCH_AHEAD) {
+                prefetch_slice(&table, (ph >> 20) as usize & (table.len() - 1));
+            }
+            let at = probe(&table, h);
+            if table[at].0 == 0 {
+                table[at] = (h, terms.len() as u32);
+                terms.push((h, 0));
+            }
+            terms[table[at].1 as usize].1 += 1;
+            tids.push(table[at].1);
         }
-        let at = probe(&table, h);
-        if table[at].0 == 0 {
-            table[at] = (h, terms.len() as u32);
-            terms.push((h, 0));
-        }
-        terms[table[at].1 as usize].1 += 1;
-        tids.push(table[at].1);
     }
-    let mut at: Vec<u32> = Vec::with_capacity(terms.len() + 1);
+    let mut at: Vec<u32> = Vec::with_capacity(terms.len());
     let mut sum = 0u32;
     for t in &terms {
         at.push(sum);
@@ -637,11 +648,15 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
 
     let log2 = ((terms.len() * 3 / 2 + 2).next_power_of_two().trailing_zeros()).max(4);
     let mut dict = vec![Entry::default(); 1 << log2];
+    let dict_mask = dict.len() - 1;
     let mut post: Vec<u8> = Vec::with_capacity(n_posts * 3 + terms.len() * 6);
-    for (t, &start) in terms.iter().zip(&starts) {
+    for (idx, (t, &start)) in terms.iter().zip(&starts).enumerate() {
+        if let Some(nt) = terms.get(idx + PREFETCH_AHEAD) {
+            prefetch_slice(&dict, (nt.0 >> (64 - log2)) as usize);
+        }
         let mut i = (t.0 >> (64 - log2)) as usize;
         while dict[i].hash != 0 {
-            i = (i + 1) & (dict.len() - 1);
+            i = (i + 1) & dict_mask;
         }
         let off = u32::try_from(post.len() / 4).expect("postings exceed 16 GiB");
         dict[i] = Entry { hash: t.0, off, df: t.1 };
@@ -666,11 +681,16 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
         bytes_of(&dict),
         &post,
     ];
-    let mut out = vec![0u8; size_of::<Header>()];
+    let head_len = size_of::<Header>() + if store_id != 0 { 8 } else { 0 };
+    let total_out = sections.iter().enumerate().fold(head_len, |len, (i, s)| {
+        let next = len + s.len();
+        if matches!(i, 0 | 3) { next.next_multiple_of(8) } else { next }
+    });
+    let mut out = Vec::with_capacity(total_out);
+    out.resize(size_of::<Header>(), 0);
     if store_id != 0 {
         out.extend_from_slice(&store_id.to_le_bytes());
     }
-    out.reserve(sections.iter().map(|s| s.len() + 8).sum());
     let mut offs = [0u64; 7];
     for (i, s) in sections.iter().enumerate() {
         offs[i] = out.len() as u64;
@@ -680,6 +700,7 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
             out.resize(out.len().next_multiple_of(8), 0);
         }
     }
+    debug_assert_eq!(out.len(), total_out);
     let mut h = Header {
         magic: MAGIC,
         gen,
@@ -708,6 +729,24 @@ pub fn build_owned(inputs: &[Input], gen: u64, next_id: u32, store_id: u64) -> V
     h.crc = crc32c(&bytes_of(&[h])[..size_of::<Header>() - 4]);
     out[..size_of::<Header>()].copy_from_slice(bytes_of(&[h]));
     out
+}
+
+#[inline(always)]
+fn prefetch_slice<T>(slice: &[T], idx: usize) {
+    if idx < slice.len() {
+        // SAFETY: `idx < slice.len()`, so the pointer lies within `slice`.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(slice.as_ptr().add(idx).cast(), std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let ptr = slice.as_ptr().add(idx);
+            std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, preserves_flags, readonly));
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (slice, idx);
+    }
 }
 
 fn probe(table: &[(u64, u32)], h: u64) -> usize {

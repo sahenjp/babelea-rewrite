@@ -228,7 +228,7 @@ unsafe fn scan_avx2_flat(win: &[u16], len: usize, k: Smooth, out: &mut Vec<u32>)
             let (lo, hi) = (_mm256_unpacklo_epi16(idx, s), _mm256_unpackhi_epi16(idx, s));
             let halves = [_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi)];
             for (v, m) in halves.into_iter().zip([mask & 0xff, mask >> 8]) {
-                // SAFETY: `end` slots were reserved and `m.count_ones() <= 8`.
+                // SAFETY: `end` slots were reserved and at most `b` hits precede this block.
                 unsafe {
                     let order = _mm256_loadu_si256(PACK[m as usize].as_ptr().cast());
                     _mm256_storeu_si256((*cur).cast(), _mm256_permutevar8x32_epi32(v, order));
@@ -239,9 +239,8 @@ unsafe fn scan_avx2_flat(win: &[u16], len: usize, k: Smooth, out: &mut Vec<u32>)
     };
     while base + 2 * STEP <= end {
         // SAFETY: `base + 32 <= end` is within `src[..end]`.
-        let (v0, v1) = unsafe {
-            (_mm256_loadu_si256(src.add(base).cast()), _mm256_loadu_si256(src.add(base + STEP).cast()))
-        };
+        let (v0, v1) =
+            unsafe { (_mm256_loadu_si256(src.add(base).cast()), _mm256_loadu_si256(src.add(base + STEP).cast())) };
         let d0 = _mm256_subs_epu16(v0, theta);
         let d1 = _mm256_subs_epu16(v1, theta);
         let any = _mm256_or_si256(d0, d1);
@@ -556,7 +555,8 @@ impl Acc {
             self.dirty[chunk] = u64::MAX;
             let mut i = 0;
             while i + 4 <= n {
-                let (d0, d1, d2, d3) = (docs[i] as usize, docs[i + 1] as usize, docs[i + 2] as usize, docs[i + 3] as usize);
+                let (d0, d1, d2, d3) =
+                    (docs[i] as usize, docs[i + 1] as usize, docs[i + 2] as usize, docs[i + 3] as usize);
                 lanes[d0] = lanes[d0].saturating_add(((imps[i] as u32 * w) >> 8) as u16);
                 lanes[d1] = lanes[d1].saturating_add(((imps[i + 1] as u32 * w) >> 8) as u16);
                 lanes[d2] = lanes[d2].saturating_add(((imps[i + 2] as u32 * w) >> 8) as u16);
@@ -592,7 +592,8 @@ impl Acc {
             self.dirty[chunk] = u64::MAX;
             let mut i = 0;
             while i + 4 <= n {
-                let (d0, d1, d2, d3) = (docs[i] as usize, docs[i + 1] as usize, docs[i + 2] as usize, docs[i + 3] as usize);
+                let (d0, d1, d2, d3) =
+                    (docs[i] as usize, docs[i + 1] as usize, docs[i + 2] as usize, docs[i + 3] as usize);
                 lanes[d0] = lanes[d0].wrapping_add(((imps[i] as u32 * w) >> 8) as u16);
                 lanes[d1] = lanes[d1].wrapping_add(((imps[i + 1] as u32 * w) >> 8) as u16);
                 lanes[d2] = lanes[d2].wrapping_add(((imps[i + 2] as u32 * w) >> 8) as u16);
@@ -608,7 +609,8 @@ impl Acc {
             let mut mask = self.dirty[chunk];
             let mut i = 0;
             while i + 4 <= n {
-                let (d0, d1, d2, d3) = (docs[i] as usize, docs[i + 1] as usize, docs[i + 2] as usize, docs[i + 3] as usize);
+                let (d0, d1, d2, d3) =
+                    (docs[i] as usize, docs[i + 1] as usize, docs[i + 2] as usize, docs[i + 3] as usize);
                 lanes[d0] = lanes[d0].wrapping_add(((imps[i] as u32 * w) >> 8) as u16);
                 lanes[d1] = lanes[d1].wrapping_add(((imps[i + 1] as u32 * w) >> 8) as u16);
                 lanes[d2] = lanes[d2].wrapping_add(((imps[i + 2] as u32 * w) >> 8) as u16);
@@ -663,31 +665,6 @@ impl Acc {
         }
     }
 
-    #[inline(always)]
-    fn any_dirty(&self, start: usize, len: usize) -> bool {
-        let first_block = start >> BLOCK_SHIFT;
-        let last_block = (start + len - 1) >> BLOCK_SHIFT;
-        let c0 = first_block >> 6;
-        let c1 = last_block >> 6;
-        if c0 == c1 {
-            let b0 = first_block & 63;
-            let b1 = last_block & 63;
-            let count = b1 - b0 + 1;
-            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << b0 };
-            return (self.dirty[c0] & mask) != 0;
-        }
-        let b0 = first_block & 63;
-        if (self.dirty[c0] & (u64::MAX << b0)) != 0 {
-            return true;
-        }
-        if self.dirty[c0 + 1..c1].iter().any(|&m| m != 0) {
-            return true;
-        }
-        let b1 = last_block & 63;
-        let hi_mask = if b1 == 63 { u64::MAX } else { (1u64 << (b1 + 1)) - 1 };
-        (self.dirty[c1] & hi_mask) != 0
-    }
-
     /// Smooths over neighbours and emits `score << 16 | offset` for lanes above `theta`.
     ///
     /// Covers `len <= CHUNK` slots from `start`; `w1`/`w2` are Q16 neighbour weights.
@@ -700,12 +677,42 @@ impl Acc {
         let from = PAD + start - 2;
         let win = &self.v[from..from + len.next_multiple_of(STEP) + 4];
         let flat = w1 == 0 && w2 == 0;
-        if !self.any_dirty(start, len) && (flat || (win[0] | win[1] | win[len + 2] | win[len + 3]) == 0) {
-            return;
-        }
         let d = dispatch();
         let f = if flat { d.flat } else { d.smooth };
-        f(win, len, Smooth { w1, w2, theta }, out);
+        let k = Smooth { w1, w2, theta };
+        // Kernel offsets restart at zero; `lo + offset < CHUNK` never carries into the score.
+        let mut emit = |lo: usize, hi: usize| {
+            let mark = out.len();
+            f(&win[lo..lo + (hi - lo).next_multiple_of(STEP) + 4], hi - lo, k, out);
+            if lo > 0 {
+                out[mark..].iter_mut().for_each(|x| *x += lo as u32);
+            }
+        };
+        // Only lanes within `reach` of a dirty block can score above zero.
+        let reach = if flat { 0 } else { 2 };
+        let first = start.saturating_sub(reach) >> BLOCK_SHIFT;
+        let last = (start + len - 1 + reach) >> BLOCK_SHIFT;
+        let mut run: Option<(usize, usize)> = None;
+        for b in first..=last {
+            if self.dirty.get(b / 64).is_none_or(|m| m >> (b % 64) & 1 == 0) {
+                continue;
+            }
+            // Range-relative and widened to whole steps, so kernels stay inside `win`.
+            let lo = (b << BLOCK_SHIFT).saturating_sub(start + reach) / STEP * STEP;
+            let hi = (((b + 1) << BLOCK_SHIFT) + reach - start).next_multiple_of(STEP).min(len);
+            run = match run {
+                // Overlapping runs merge, so no lane is reported twice.
+                Some((from, to)) if lo <= to => Some((from, hi)),
+                Some((from, to)) => {
+                    emit(from, to);
+                    Some((lo, hi))
+                }
+                None => Some((lo, hi)),
+            };
+        }
+        if let Some((from, to)) = run {
+            emit(from, to);
+        }
     }
 }
 
@@ -915,5 +922,74 @@ mod tests {
         let mut got = vec![];
         a.scan(0, 40, u16::MAX, u16::MAX, u16::MAX - 1, &mut got);
         assert_eq!(got, (0..40).map(|i| 0xffff_0000 | i).collect::<Vec<u32>>());
+    }
+
+    /// Writes a lane and marks its block, as accumulation does.
+    fn set(a: &mut Acc, slot: usize, x: u16) {
+        a.v[PAD + slot] = x;
+        a.dirty[slot / CHUNK] |= 1 << ((slot % CHUNK) >> BLOCK_SHIFT);
+    }
+
+    /// Compares `scan` with a full-range scalar pass, smoothed and flat.
+    fn assert_skip_parity(a: &Acc, start: usize, len: usize, w1: u16, w2: u16, theta: u16) {
+        assert_scan_parity(a, start, len, w1, w2, theta);
+        let win = &a.v[PAD + start - 2..PAD + start + len.next_multiple_of(STEP) + 2];
+        let (mut want, mut got) = (vec![7], vec![7]);
+        scan_scalar_flat(win, len, Smooth { w1: 0, w2: 0, theta }, &mut want);
+        a.scan(start, len, 0, 0, theta, &mut got);
+        assert_eq!(got, want, "flat start {start} len {len} theta {theta}");
+    }
+
+    #[test]
+    fn block_skipping_matches_a_full_scan() {
+        let mut r = Rng(0x2545_f491_4f6c_dd1d);
+        let mut a = Acc::default();
+        let slots = 3 * CHUNK;
+        for round in 0..500 {
+            a.reset(slots);
+            let len = match round % 4 {
+                0 => CHUNK - r.next() % 40,
+                1 => r.next() % 5000,
+                _ => 1 + r.next() % CHUNK,
+            };
+            let start = match round % 3 {
+                0 => r.next() % (slots - len),
+                // Just around a chunk boundary.
+                1 => (CHUNK - 3 + r.next() % 7).min(slots - len),
+                _ => (r.next() % 100 * BLOCK + r.next() % 5).min(slots - len),
+            };
+            if round % 5 == 0 {
+                // Dense: every block of the neighbourhood is dirty.
+                for slot in start.saturating_sub(2)..(start + len + 2).min(slots) {
+                    set(&mut a, slot, (r.next() % 900) as u16);
+                }
+            } else {
+                for _ in 0..1 + r.next() % 12 {
+                    let edge = (start / BLOCK + r.next() % (len / BLOCK + 2)) * BLOCK;
+                    let at = match r.next() % 3 {
+                        0 => start + r.next() % (len + 1),
+                        _ => (edge + r.next() % 5).saturating_sub(2),
+                    };
+                    let x = if r.next().is_multiple_of(4) { u16::MAX } else { r.next() as u16 };
+                    set(&mut a, at.min(slots - 1), x);
+                }
+            }
+            let theta = [0, (r.next() % 600) as u16, u16::MAX - 1][round % 3];
+            assert_skip_parity(&a, start, len, r.next() as u16, r.next() as u16, theta);
+        }
+    }
+
+    #[test]
+    fn block_skipping_keeps_hits_at_block_edges() {
+        let mut a = Acc::default();
+        for at in [1021, 1022, 1023, 1024, 1025, 1026, 2047, 2048, CHUNK - 1, CHUNK, CHUNK + 1] {
+            a.reset(2 * CHUNK);
+            set(&mut a, at, 1000);
+            for start in [0, 1, 7, 1019, 1022, 1023, 1024, 1025, 1026, CHUNK - 5] {
+                for len in [1, 3, 16, 1023, 1024, 1025, 3000, CHUNK] {
+                    assert_skip_parity(&a, start, len, u16::MAX, u16::MAX, 0);
+                }
+            }
+        }
     }
 }
